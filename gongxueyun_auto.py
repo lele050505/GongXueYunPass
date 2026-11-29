@@ -141,7 +141,11 @@ def send_email(subject, content, recipient=None):
     smtp_user = (os.getenv("SMTP_USER") or "").strip()
     smtp_recipient = (recipient or os.getenv("SMTP_RECIPIENT") or smtp_user).strip()
     smtp_server = (os.getenv("SMTP_SERVER") or "smtp.gmail.com").strip()
-    smtp_port = int(os.getenv("SMTP_PORT", "465"))
+    smtp_port_raw = (os.getenv("SMTP_PORT") or "").strip()
+    try:
+        smtp_port = int(smtp_port_raw) if smtp_port_raw else 465
+    except ValueError:
+        smtp_port = 465
     if not smtp_password or not smtp_user or not smtp_recipient:
         print("[CLOCK_API_RAW] SMTP credentials or recipient not configured. Email notification skipped.")
         return False

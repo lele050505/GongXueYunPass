@@ -151,8 +151,8 @@ class TestCompatAdapter(unittest.TestCase):
         mock_session_1.close.assert_called_once()
 
     def test_send_email_skips_when_unconfigured(self):
-        for k in ("SMTP_PASSWORD", "SMTP_USER", "SMTP_RECIPIENT"):
-            os.environ.pop(k, None)
+        for k in ("SMTP_PASSWORD", "SMTP_USER", "SMTP_RECIPIENT", "SMTP_SERVER", "SMTP_PORT"):
+            os.environ[k] = ""
         self.assertFalse(gongxueyun_auto.send_email("subject", "body"))
 
 if __name__ == "__main__":
