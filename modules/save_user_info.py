@@ -207,7 +207,7 @@ def save_user_info(
         "outRegisterNo": out_reg if out_reg else None
     }
 
-    res = session.post(url, headers=headers, json=data, verify=False)
+    res = session.post(url, headers=headers, json=data, verify=False, timeout=25)
     res_text = res.text
     print(f"[CLOCK_API_FIRST] status={res.status_code} body={res.text}", flush=True)
 
@@ -217,8 +217,9 @@ def save_user_info(
         alipay_url = url.replace("/attendence/clock/v6/save", "/usercenter/alipay/v1/createAxdjk")
 
         def fetch_new_alipay_ticket():
+            nonlocal session
             try:
-                r_create = session.post(alipay_url, headers=h2, json={}, verify=False)
+                r_create = session.post(alipay_url, headers=h2, json={}, verify=False, timeout=20)
                 j = r_create.json()
                 print(f"[ALIPAY_304_CREATE] {r_create.text}", flush=True)
                 if j.get("code") == 200 and isinstance(j.get("data"), dict):
@@ -226,6 +227,11 @@ def save_user_info(
                     return data_dict.get("outRegisterNo"), data_dict.get("registerUrl")
             except Exception as ex:
                 print(f"[ALIPAY_304_CREATE_ERROR] {ex}", flush=True)
+                try:
+                    session.close()
+                except Exception:
+                    pass
+                session = requests.Session()
             return None, None
 
         try:
@@ -272,28 +278,43 @@ def save_user_info(
                     data["outRegisterNo"] = out_no
                     data["t"] = aes_encrypt(str(int(time.time() * 1000)))
                     data["sign"] = create_sign(text)
-                    res_poll = session.post(url, headers=headers, json=data, verify=False)
-                    
-                    if attempt % 5 == 0 or '"code":200' in res_poll.text:
+                    res_poll = None
+                    try:
+                        res_poll = session.post(url, headers=headers, json=data, verify=False, timeout=20)
+                    except Exception as poll_err:
                         elapsed_total = int(time.time() - overall_start)
-                        print(f"[ALIPAY_AUTO_POLL #{attempt} / {elapsed_total}s] status={res_poll.status_code} body={res_poll.text}", flush=True)
-
-                    # 成功入库
-                    if '"code":200' in res_poll.text and '"success"' in res_poll.text and "304" not in res_poll.text:
-                        res = res_poll
-                        res_text = res_poll.text
-                        latest_auth_info = {}
-                        verified_success = True
-                        popup_windows_notice(
-                            "工学云自动打卡成功",
-                            f"已检测到支付宝验证通过，工学云打卡已自动完成！\\n响应: {res_text}",
-                            timeout_sec=15
+                        print(
+                            f"[ALIPAY_AUTO_POLL_WARN #{attempt} / {elapsed_total}s] 轮询网络/代理波动（已重置会话继续等待）: {poll_err}",
+                            flush=True,
                         )
-                        break
+                        try:
+                            session.close()
+                        except Exception:
+                            pass
+                        session = requests.Session()
+
+                    if res_poll is not None:
+                        if attempt % 5 == 0 or '"code":200' in res_poll.text:
+                            elapsed_total = int(time.time() - overall_start)
+                            print(f"[ALIPAY_AUTO_POLL #{attempt} / {elapsed_total}s] status={res_poll.status_code} body={res_poll.text}", flush=True)
+
+                        # 成功入库
+                        if '"code":200' in res_poll.text and '"success"' in res_poll.text and "304" not in res_poll.text:
+                            res = res_poll
+                            res_text = res_poll.text
+                            latest_auth_info = {}
+                            verified_success = True
+                            popup_windows_notice(
+                                "工学云自动打卡成功",
+                                f"已检测到支付宝验证通过，工学云打卡已自动完成！\\n响应: {res_text}",
+                                timeout_sec=15
+                            )
+                            break
 
                     # 检测单号是否已在工学云服务端过期（或当前单号已持续超过 280 秒）
                     ticket_age = time.time() - current_ticket_start
-                    is_expired = "验证已过期" in res_poll.text or ticket_age >= 280
+                    poll_body = res_poll.text if res_poll is not None else ""
+                    is_expired = "验证已过期" in poll_body or ticket_age >= 280
 
                     if is_expired and (time.time() - overall_start < 1700):
                         print(f"[ALIPAY_AUTO_REFRESH] 检测到单号 {out_no} 已过期/临近过期 (已用时 {int(ticket_age)}s)，正在自动申请新单号...", flush=True)

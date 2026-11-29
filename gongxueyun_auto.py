@@ -1,5 +1,6 @@
 import os
 import sys
+import time
 import argparse
 import json
 import smtplib
@@ -11,6 +12,47 @@ import requests
 import compat_adapter
 from modules.load_config import load_config
 from modules.send_sign_in_threading import send_sign_in_threading
+
+_PROXY_RETRY_INSTALLED = False
+
+def _install_proxy_retry_patch(max_retries: int = 4, backoff_base: float = 2.0):
+    """
+    为代理模式安装全局瞬时网络异常自动重试补丁：
+    针对短效动态代理 IP 满期切换导致的 ProxyError / SSLError / ConnectionError / Timeout，
+    自动释放失效的 Keep-Alive 连接池并退避重试，触发上游代理重新建立隧道。
+    """
+    global _PROXY_RETRY_INSTALLED
+    if _PROXY_RETRY_INSTALLED:
+        return
+
+    orig_request = requests.Session.request
+    retryable_errors = (
+        requests.exceptions.ProxyError,
+        requests.exceptions.SSLError,
+        requests.exceptions.ConnectionError,
+        requests.exceptions.Timeout,
+    )
+
+    def patched_request(self, method, url, *args, **kwargs):
+        kwargs.setdefault("timeout", 25)
+        for attempt in range(1, max_retries + 1):
+            try:
+                return orig_request(self, method, url, *args, **kwargs)
+            except retryable_errors as e:
+                if attempt >= max_retries:
+                    raise
+                print(
+                    f"[PROXY_RETRY {attempt}/{max_retries - 1}] 请求 {url} 遇到瞬时代理/网络异常 ({type(e).__name__}: {e})，重置连接池后重试...",
+                    flush=True,
+                )
+                try:
+                    self.close()
+                except Exception:
+                    pass
+                time.sleep(min(backoff_base * attempt, 6.0))
+
+    requests.Session.request = patched_request
+    _PROXY_RETRY_INSTALLED = True
 
 def _mask_proxy_url(proxy_url: str) -> str:
     """
@@ -80,6 +122,7 @@ def setup_proxy():
         no_proxy_val = ",".join(existing_no_proxy)
         os.environ["NO_PROXY"] = no_proxy_val
         os.environ["no_proxy"] = no_proxy_val
+        _install_proxy_retry_patch()
         print(f"[PROXY] Proxy configured successfully: {_mask_proxy_url(selected_proxy)}")
         print(f"[PROXY] NO_PROXY configured: {no_proxy_val}")
     else:
