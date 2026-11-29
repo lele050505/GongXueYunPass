@@ -1,11 +1,14 @@
 import os
 import json
+import tempfile
+import importlib
 import unittest
+from datetime import datetime
 from unittest.mock import MagicMock, patch
 import requests
 import compat_adapter
 import gongxueyun_auto
-from modules import save_user_info
+from modules import save_user_info, holiday_filter, get_login_token
 
 class TestCompatAdapter(unittest.TestCase):
     def setUp(self):
@@ -154,6 +157,74 @@ class TestCompatAdapter(unittest.TestCase):
         for k in ("SMTP_PASSWORD", "SMTP_USER", "SMTP_RECIPIENT", "SMTP_SERVER", "SMTP_PORT"):
             os.environ[k] = ""
         self.assertFalse(gongxueyun_auto.send_email("subject", "body"))
+
+    def test_encrypted_session_cache_roundtrip_and_password_isolation(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache_path = os.path.join(tmpdir, "session_cache.json")
+            user_info = {"token": "secret-jwt-token", "userId": "998877"}
+            with patch.object(get_login_token, "get_cache_file", return_value=cache_path):
+                get_login_token.save_cached_session("13800138000", "Pass123!", user_info)
+                with open(cache_path, "r", encoding="utf-8") as f:
+                    raw = f.read()
+                self.assertNotIn("13800138000", raw)
+                self.assertNotIn("secret-jwt-token", raw)
+
+                loaded = get_login_token.load_cached_session("13800138000", "Pass123!")
+                self.assertEqual(loaded["token"], "secret-jwt-token")
+                self.assertEqual(loaded["userId"], "998877")
+
+                wrong_pwd = get_login_token.load_cached_session("13800138000", "WrongPass")
+                self.assertIsNone(wrong_pwd)
+
+    def test_proxy_probe_failure_falls_back_to_direct_with_notice(self):
+        os.environ["PROXY_URL"] = "http://user1:Secret999@1.2.3.4:18888"
+        os.environ.pop("PROXY_API_URL", None)
+        with (
+            patch.object(gongxueyun_auto, "_probe_proxy_health", return_value=False),
+            patch("modules.network_patch.apply_network_patch"),
+        ):
+            gongxueyun_auto.setup_proxy()
+
+        self.assertIsNone(os.environ.get("HTTPS_PROXY"))
+        self.assertIn("已自动降级直连", gongxueyun_auto.PROXY_FALLBACK_NOTICE)
+        self.assertNotIn("Secret999", gongxueyun_auto.PROXY_FALLBACK_NOTICE)
+
+    def test_holiday_filter_saturday_switch_and_cdn_parse(self):
+        cdn_payload = json.dumps({
+            "days": [
+                {"date": "2026-10-01", "name": "国庆节", "isOffDay": True},
+                {"date": "2026-10-10", "name": "国庆节", "isOffDay": False},
+            ]
+        }).encode("utf-8")
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def read(self):
+                return cdn_payload
+
+        with patch("urllib.request.urlopen", return_value=_FakeResp()):
+            should_off, _ = holiday_filter.check_workday_status(datetime(2026, 10, 1))
+            self.assertFalse(should_off)
+
+            os.environ["WORK_ON_SATURDAY"] = "false"
+            should_make_up, _ = holiday_filter.check_workday_status(datetime(2026, 10, 10))
+            self.assertTrue(should_make_up)
+
+            should_sat_off, _ = holiday_filter.check_workday_status(datetime(2026, 11, 28))
+            self.assertFalse(should_sat_off)
+
+            os.environ["WORK_ON_SATURDAY"] = "true"
+            should_sat_on, _ = holiday_filter.check_workday_status(datetime(2026, 11, 28))
+            self.assertTrue(should_sat_on)
+
+    def test_index_import_has_no_side_effects(self):
+        with patch.object(gongxueyun_auto, "run_task") as mock_run:
+            import index
+            importlib.reload(index)
+            mock_run.assert_not_called()
 
 if __name__ == "__main__":
     unittest.main()

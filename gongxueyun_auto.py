@@ -14,6 +14,35 @@ from modules.load_config import load_config
 from modules.send_sign_in_threading import send_sign_in_threading
 
 _PROXY_RETRY_INSTALLED = False
+PROXY_FALLBACK_NOTICE = ""
+
+
+def _probe_proxy_health(proxy_url: str, attempts: int = 2, timeout: int = 12) -> bool:
+    """
+    轻量探测代理是否可稳定连通工学云 9000 端口，避免代理不可用时导致整次任务失败。
+    可通过环境变量 SKIP_PROXY_PROBE=true 跳过（如单元测试场景）。
+    """
+    skip_val = (os.environ.get("SKIP_PROXY_PROBE") or "").strip().lower()
+    if skip_val in ("1", "true", "yes"):
+        return True
+
+    probe_url = "https://api.moguding.net:9000/session/captcha/v1/get"
+    proxies = {"http": proxy_url, "https": proxy_url}
+    for i in range(1, attempts + 1):
+        sess = requests.Session()
+        sess.trust_env = False
+        try:
+            resp = sess.post(probe_url, json={}, proxies=proxies, timeout=timeout, verify=False)
+            if resp.status_code:
+                return True
+        except Exception as e:
+            print(f"[PROXY_PROBE {i}/{attempts}] 代理健康检查失败 ({type(e).__name__}: {e})", flush=True)
+        finally:
+            try:
+                sess.close()
+            except Exception:
+                pass
+    return False
 
 def _install_proxy_retry_patch(max_retries: int = 4, backoff_base: float = 2.0):
     """
@@ -80,13 +109,15 @@ def _mask_proxy_url(proxy_url: str) -> str:
     return proxy_url
 
 def setup_proxy():
+    global PROXY_FALLBACK_NOTICE
+    PROXY_FALLBACK_NOTICE = ""
     proxy_url = os.environ.get("PROXY_URL", "").strip()
     proxy_api_url = os.environ.get("PROXY_API_URL", "").strip()
     selected_proxy = None
 
     if proxy_api_url:
         try:
-            print(f"[PROXY] Fetching dynamic proxy from API: {proxy_api_url}")
+            print(f"[PROXY] Fetching dynamic proxy from API: {_mask_proxy_url(proxy_api_url)}")
             resp = requests.get(proxy_api_url, timeout=10)
             text = resp.text.strip()
             if text:
@@ -109,6 +140,18 @@ def setup_proxy():
     if not selected_proxy and proxy_url:
         selected_proxy = proxy_url if (proxy_url.startswith("http") or proxy_url.startswith("socks")) else f"http://{proxy_url}"
         print(f"[PROXY] Using static PROXY_URL: {_mask_proxy_url(selected_proxy)}")
+
+    if selected_proxy:
+        if not _probe_proxy_health(selected_proxy):
+            for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+                os.environ.pop(key, None)
+            PROXY_FALLBACK_NOTICE = (
+                "\n\n【代理告警：已自动降级直连】\n"
+                f"检测到当前代理（{_mask_proxy_url(selected_proxy)}）无法连通工学云 9000 端口，"
+                "系统已自动切换为直连兜底模式以确保任务不中断，请检查代理服务或中转服务器状态。"
+            )
+            print(f"[PROXY_FALLBACK] 代理连通性探测失败，已自动降级为直连模式！", flush=True)
+            selected_proxy = None
 
     if selected_proxy:
         os.environ["HTTP_PROXY"] = selected_proxy
@@ -171,54 +214,63 @@ def send_email(subject, content, recipient=None):
 def submit_reports(users):
     """
     智能周报与月报自动管理：
-    自动检查历史周报与月报，无缝延续已有序号，对漏交的周报进行智能补齐提交
+    遍历所有启用用户，自动检查历史周报与月报，无缝延续已有序号，对漏交的周报进行智能补齐提交
     """
-    if not users:
-        return {"status": "skipped", "message": "No user found"}
-    user = users[0]
-    try:
-        from modules.get_login_token import get_token
-        userInfo = get_token(user)
-        if userInfo and userInfo.get("token") and userInfo.get("userId"):
-            from modules.report_manager import auto_manage_reports
-            res = auto_manage_reports(user, userInfo["token"], userInfo["userId"])
-            print(f"[CLOCK_API_RAW] Report submission result: {json.dumps(res, ensure_ascii=False)}")
-            return res
-        err_res = {"status": "error", "message": "登录未返回有效 token/userId，跳过周月报提交"}
-        print(f"[CLOCK_API_RAW] Report submission result: {json.dumps(err_res, ensure_ascii=False)}")
-        return err_res
-    except Exception as e:
-        print(f"[REPORT_SUBMIT_WARN] 自动提交报告流程异常: {e}")
-        report_res = {"status": "error", "message": f"自动提交报告异常: {e}"}
-        print(f"[CLOCK_API_RAW] Report submission result: {json.dumps(report_res, ensure_ascii=False)}")
-        return report_res
+    enabled_users = [u for u in (users or []) if u.get("enable", True)]
+    if not enabled_users:
+        return {"status": "skipped", "message": "No enabled user found"}
 
-def main():
-    parser = argparse.ArgumentParser(description="GongXueYun Pass Auto Clock & Report")
-    parser.add_argument("--mode", type=str, default="auto", help="Execution mode: auto, clock, report")
-    args = parser.parse_args()
+    from modules.get_login_token import get_token
+    from modules.report_manager import auto_manage_reports
 
-    print(f"[CLOCK_API_RAW] Initializing GongXueYun Auto with mode={args.mode}")
+    all_results = []
+    for idx, user in enumerate(enabled_users):
+        label = user.get("remark") or f"User#{idx + 1}"
+        try:
+            userInfo = get_token(user)
+            if userInfo and userInfo.get("token") and userInfo.get("userId"):
+                res = auto_manage_reports(user, userInfo["token"], userInfo["userId"])
+                all_results.append({"user": label, **res})
+            else:
+                all_results.append({"user": label, "status": "error", "message": "登录未返回有效 token/userId，跳过周月报提交"})
+        except Exception as e:
+            print(f"[REPORT_SUBMIT_WARN] [{label}] 自动提交报告流程异常: {e}")
+            all_results.append({"user": label, "status": "error", "message": f"自动提交报告异常: {e}"})
 
-    # 1. 节假日智能跳过（周六除外打卡）检测（报告模式不跳过）
+    if len(all_results) == 1:
+        single = dict(all_results[0])
+        single.pop("user", None)
+        print(f"[CLOCK_API_RAW] Report submission result: {json.dumps(single, ensure_ascii=False)}")
+        return single
+
+    has_error = any(item.get("status") == "error" for item in all_results)
+    has_success = any(item.get("status") == "success" for item in all_results)
+    overall_status = "partial_success" if (has_error and has_success) else ("error" if has_error else "success")
+    summary = {"status": overall_status, "details": all_results}
+    print(f"[CLOCK_API_RAW] Report submission result: {json.dumps(summary, ensure_ascii=False)}")
+    return summary
+
+def run_task(mode="auto"):
+    """执行一次完整的工学云自动化流程（支持 auto / clock / report）"""
+    print(f"[CLOCK_API_RAW] Initializing GongXueYun Auto with mode={mode}")
+
+    # 1. 节假日智能跳过（默认周六打卡，可通过 WORK_ON_SATURDAY 关闭；报告模式不跳过）
     force_checkin = os.environ.get("FORCE_CHECKIN", "").strip().lower() in ["1", "true", "yes"]
-    if args.mode != "report":
+    if mode != "report":
         try:
             from modules.holiday_filter import check_workday_status
             should_checkin, holiday_reason = check_workday_status()
             print(f"[HOLIDAY_CHECK] {holiday_reason}", flush=True)
             if not should_checkin and not force_checkin:
                 print(f"[HOLIDAY_CHECK] 任务跳过: {holiday_reason}")
-                # 推送一条休息日轻量提醒
                 compat_adapter.notify_all("工学云休息日提醒", f"📅 {holiday_reason}\n今日不执行自动打卡，祝您休息愉快！")
-                return
+                return {"status": "skipped", "reason": holiday_reason}
         except Exception as e:
             print(f"[HOLIDAY_CHECK_WARN] 节假日检测异常: {e}，默认继续执行打卡")
 
-    # 2. 拟人化随机延迟 (0~5 分钟随机抖动，避免秒级固定打卡特征)
-    if os.environ.get("GITHUB_ACTIONS") and not force_checkin and args.mode != "report":
-        import random, time
-        # 随机 10 到 180 秒微延迟
+    # 2. 拟人化随机延迟 (15~150 秒随机抖动，避免秒级固定打卡特征)
+    if os.environ.get("GITHUB_ACTIONS") and not force_checkin and mode != "report":
+        import random
         delay_sec = random.randint(15, 150)
         print(f"[JITTER] 开启防风控拟人化时间随机抖动，随机延迟 {delay_sec} 秒后开始打卡...", flush=True)
         time.sleep(delay_sec)
@@ -233,16 +285,16 @@ def main():
 
     if not users:
         print("[CLOCK_API_RAW] No valid user configuration found. Skipping sign-in.")
-        return
+        return {"status": "skipped", "reason": "No user"}
 
     clock_res = {}
     report_res = {}
 
-    if args.mode == "report":
+    if mode == "report":
         print("[CLOCK_API_RAW] 当前为周月报专项模式，跳过打卡直接执行周月报自动管理与补齐", flush=True)
         clock_res = {"status": "skipped", "message": "Report mode"}
         report_res = submit_reports(users)
-    elif args.mode == "clock":
+    elif mode == "clock":
         clock_res = send_sign_in_threading(users)
         print(f"[CLOCK_API_RAW] Clock/Sign-in result: {json.dumps(clock_res, ensure_ascii=False)}")
         report_res = {"status": "skipped", "message": "Clock only mode"}
@@ -268,7 +320,12 @@ def main():
     except Exception as e:
         print(f"[CLOCK_API_RAW] Error compiling auth notice: {e}")
 
-    notify_content = f"工学云自动化运行结果 ({args.mode}):\n打卡结果: {json.dumps(clock_res, ensure_ascii=False)}\n报告结果: {json.dumps(report_res, ensure_ascii=False)}{auth_notice}"
+    notify_content = (
+        f"工学云自动化运行结果 ({mode}):\n"
+        f"打卡结果: {json.dumps(clock_res, ensure_ascii=False)}\n"
+        f"报告结果: {json.dumps(report_res, ensure_ascii=False)}"
+        f"{PROXY_FALLBACK_NOTICE}{auth_notice}"
+    )
     compat_adapter.notify_all("工学云打卡与周月报通知", notify_content)
 
     email_subject = "工学云需要安全验证提醒" if auth_notice else "工学云自动打卡与报告结果通知"
@@ -280,6 +337,14 @@ def main():
         clean_old_issues(keep_open_max=2)
     except Exception as e:
         print(f"[ISSUE_CLEAN_WARN] 清理历史 Issue 异常: {e}")
+
+    return {"clock": clock_res, "report": report_res}
+
+def main():
+    parser = argparse.ArgumentParser(description="GongXueYun Pass Auto Clock & Report")
+    parser.add_argument("--mode", type=str, default="auto", help="Execution mode: auto, clock, report")
+    args = parser.parse_args()
+    run_task(mode=args.mode)
 
 if __name__ == "__main__":
     main()

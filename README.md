@@ -10,20 +10,20 @@
 
 ## 🌟 核心功能特性
 
-- **⚡ 完整支持最新官方接口**：适配工学云/蘑菇钉 `v6.0` 协议，支持滑动拼图验证码识别、AES 加密鉴权、固定设备指纹及会话凭证缓存复用。
-- **⏰ 双保险智能定时调度**：
+- **⚡ 完整支持最新官方接口**：适配工学云/蘑菇钉 `v6.0` 协议，支持滑动拼图验证码识别、AES 加密鉴权、固定设备指纹及**跨次 AES 加密会话凭证缓存**（Token 有效期内免重复滑块登录）。
+- **⏰ 智能定时与灵活策略**：
   - **上班打卡**：`09:30`（北京时间）主打卡 + `11:15` 二次保底补签（已打卡自动跳过）。
   - **下班打卡**：`17:30`（北京时间）主打卡 + `19:30` 二次保底补签（已打卡自动跳过）。
-  - **节假日与防风控策略**：自动识别法定节假日休假与周日休息日跳过打卡（**周六正常打卡**）；内置 15~150 秒拟人化随机时间抖动与 GPS 坐标微漂移。
+  - **节假日与周六策略**：优先查询稳定静态节假日 CDN，自动跳过法定节假日与周日（支持 `WORK_ON_SATURDAY` 开关控制周六是否打卡，默认开启）；内置 15~150 秒拟人化随机时间抖动与 GPS 坐标微漂移。
   - **手动按需触发**：支持在 GitHub Actions 选择 `mode`（`auto` / `clock` / `report`）、`sign_type`（`START` / `END`）和 `force_checkin`。
 - **📝 周报 & 月报全自动提交（含问卷与去重）**：
-  - 自动拉取云端历史周月报进行精准去重，杜绝重复提交；
+  - 自动拉取云端历史周月报进行精准去重，支持多账号启用遍历，杜绝重复提交；
   - 自动读取学校最新的问卷模板并勾选首项（`optionEntity[0]`），支持未批阅周报缺失问卷的 `v3/update` 原位补填；
   - 支持内置高质量轮换模板，也支持配置 `GEMINI_API_KEY` / `AI_API_KEY` 智能生成。
-- **🌐 国内代理与高可用容错（防 304 风控 + 断连自愈）**：
+- **🌐 国内代理与高可用容错（防 304 风控 + 自动探测降级）**：
   - 支持 `PROXY_URL`（静态/鉴权代理）与 `PROXY_API_URL`（动态短效代理提取 API）；
   - **安全隔离**：自动设置 `NO_PROXY` 排除 `api.github.com` / `github.com` 确保 Issue 通知直连，并在日志中自动对代理账密脱敏（`http://***@host:port`）；
-  - **瞬时断连自愈**：针对短效家宽 IP 到期引发的 `ProxyError`、`SSLEOFError`、`RemoteDisconnected` 自动清理连接池并退避重试；
+  - **健康探测与熔断降级**：每次启动先做轻量代理连通探测，异常时自动降级为直连模式并附带告警通知，避免代理单点故障导致漏卡；运行过程中遇 `ProxyError` / `SSLEOFError` / `RemoteDisconnected` 自动清理连接池并退避重试；
   - 若使用固定公网 IP 的国内服务器中转白名单短效代理，可直接使用 [deploy/ecs_proxy_template.py](deploy/ecs_proxy_template.py)。
 - **🛡️ 304 风控闭环：30 分钟长效轮询 + 手机直跳**：
   - 触发 304 安全风控时自动创建支付宝核验单并推送微信（PushPlus / Server酱）与 GitHub Issue 提醒；
@@ -56,6 +56,7 @@
 | `SENDKEY` | 选填 | Server酱 SendKey | `SCTxxxxxxxx` |
 | `PROXY_URL` | 选填 | 国内 HTTP/SOCKS 代理地址（支持账密鉴权，避开海外 IP 风控） | `http://user:pass@proxy.example.com:18888` |
 | `PROXY_API_URL` | 选填 | 动态代理提取 API 地址（返回 `ip:port`、`user:pass@ip:port` 或 JSON） | `https://api.example.com/getip` |
+| `WORK_ON_SATURDAY` | 选填 | 周六是否打卡（默认 `true`，双休可设为 `false`） | `false` |
 | `SMTP_USER` | 选填 | 邮件通知发件邮箱账号（不配则跳过邮件） | `sender@example.com` |
 | `SMTP_PASSWORD` | 选填 | 邮箱授权码 / 应用专用密码 | `your_smtp_app_password` |
 | `SMTP_RECIPIENT` | 选填 | 邮件通知收件人邮箱（默认同 `SMTP_USER`） | `receiver@example.com` |

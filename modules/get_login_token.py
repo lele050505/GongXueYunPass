@@ -29,27 +29,50 @@ def get_cache_file():
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     return os.path.join(base_dir, "session_cache.json")
 
-def load_cached_session(phone):
+def _derive_cache_identity(phone, password):
+    """派生脱敏的缓存索引键与 16 字节用户专属 AES 密钥，避免明文落盘"""
+    p_str = str(phone or "").strip()
+    pwd_str = str(password or "")
+    index_key = hashlib.sha256(f"gxy_idx:{p_str}".encode("utf-8")).hexdigest()[:16]
+    aes_key = hashlib.sha256(f"gxy_cache:{p_str}:{pwd_str}".encode("utf-8")).hexdigest()[:16]
+    return index_key, aes_key
+
+def load_cached_session(phone, password=""):
     cache_file = get_cache_file()
     if os.path.exists(cache_file):
         try:
             with open(cache_file, "r", encoding="utf-8") as f:
                 data = json.load(f)
-                cached = data.get(str(phone))
-                if cached and cached.get("token") and cached.get("userId"):
+            index_key, aes_key = _derive_cache_identity(phone, password)
+            entry = data.get(index_key)
+            if isinstance(entry, dict) and entry.get("v") == 2 and entry.get("enc"):
+                decrypted = aes_decrypt(entry["enc"], key=aes_key)
+                cached = json.loads(decrypted)
+                if isinstance(cached, dict) and cached.get("token") and cached.get("userId"):
                     return cached
         except Exception:
-            pass
+            return None
     return None
 
-def save_cached_session(phone, user_info):
+def save_cached_session(phone, password, user_info):
     cache_file = get_cache_file()
     try:
         data = {}
         if os.path.exists(cache_file):
-            with open(cache_file, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        data[str(phone)] = user_info
+            try:
+                with open(cache_file, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        # 清理非 v2 明文旧缓存，只保留加密条目
+                        data = {
+                            k: v for k, v in loaded.items()
+                            if isinstance(v, dict) and v.get("v") == 2 and v.get("enc")
+                        }
+            except Exception:
+                data = {}
+        index_key, aes_key = _derive_cache_identity(phone, password)
+        encrypted_payload = aes_encrypt(json.dumps(user_info, ensure_ascii=False), key=aes_key)
+        data[index_key] = {"v": 2, "enc": encrypted_payload}
         with open(cache_file, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
     except Exception as e:
@@ -65,13 +88,13 @@ def check_token_alive(token, userId):
         "user-agent": DART_USER_AGENT,
     }
     try:
-        r = requests.post(url, json={"state": ""}, headers=headers, timeout=6, verify=False)
+        r = requests.post(url, json={"state": ""}, headers=headers, timeout=15, verify=False)
         return r.status_code == 200 and r.json().get("code") == 200
     except Exception:
         return False
 
 def _post_request(url, headers, data, error_message):
-    response = requests.post(url, headers=headers, json=data, verify=False)
+    response = requests.post(url, headers=headers, json=data, verify=False, timeout=15)
     if response.status_code != 200:
         raise ValueError(f"{error_message}: {response.text}")
     return response.json()
@@ -79,10 +102,11 @@ def _post_request(url, headers, data, error_message):
 
 def get_token(user, force_refresh=False):
     phone = str(user["phone"]).strip()
+    password = str(user.get("password", ""))
     
     # 优先复用持久化 Token，避免频繁滑块登录触发异地/机器风控
     if not force_refresh:
-        cached = load_cached_session(phone)
+        cached = load_cached_session(phone, password)
         if cached:
             token = cached.get("token")
             userId = cached.get("userId")
@@ -112,7 +136,7 @@ def get_token(user, force_refresh=False):
     user_info = json.loads(aes_decrypt(rsp.get("data", "")))
     user_info["cached_at"] = int(time.time())
     user_info["deviceId"] = fixed_device_id
-    save_cached_session(phone, user_info)
+    save_cached_session(phone, password, user_info)
     print(f"[SESSION] 登录成功并缓存会话凭证 (设备ID已永久固化: {fixed_device_id[:8]}***)")
     return user_info
 
