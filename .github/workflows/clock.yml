@@ -64,13 +64,19 @@ jobs:
           LONGITUDE: ${{ secrets.LONGITUDE }}
           LATITUDE: ${{ secrets.LATITUDE }}
           DESCRIPTION: ${{ secrets.DESCRIPTION }}
-          OUT_REGISTER_NO: ${{ secrets.OUT_REGISTER_NO }}
           SECRET: ${{ secrets.SECRET }}
           PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN || secrets.SECRET }}
           SENDKEY: ${{ secrets.SENDKEY || secrets.SECRET }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_RECIPIENT: ${{ secrets.SMTP_RECIPIENT }}
+          SMTP_SERVER: ${{ secrets.SMTP_SERVER }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           PROXY_URL: ${{ secrets.PROXY_URL }}
           PROXY_API_URL: ${{ secrets.PROXY_API_URL }}
+          REPORT_START_DATE: ${{ secrets.REPORT_START_DATE }}
+          REPORT_START_MONTH: ${{ secrets.REPORT_START_MONTH }}
+          PAGES_JUMP_BASE_URL: ${{ secrets.PAGES_JUMP_BASE_URL }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           AI_API_KEY: ${{ secrets.AI_API_KEY }}
         run: python gongxueyun_auto.py --mode ${{ inputs.mode || 'auto' }}

@@ -527,7 +527,7 @@ def auto_manage_reports(user, token, user_id):
         hist_months = get_submitted_history(token, user_id, plan_id, "month")
 
         submitted_week_starts = set()
-        max_week_num = 14
+        max_week_num = 0
         for item in hist_weeks:
             st = (item.get("startTime") or "")[:10]
             if st:
@@ -542,14 +542,21 @@ def auto_manage_reports(user, token, user_id):
             if ym:
                 submitted_months.add(ym)
 
+        default_week_start = (
+            max(submitted_week_starts)
+            if submitted_week_starts
+            else (datetime.now(shanghai_tz) - timedelta(days=30)).strftime("%Y-%m-%d")
+        )
+        report_start_date = (os.getenv("REPORT_START_DATE") or "").strip() or default_week_start
+
         print(f"[REPORT_MANAGER] 历史去重基线: 已交周报 {len(submitted_week_starts)} 篇 (最大序号: 第{max_week_num}周), 已交月报 {sorted(submitted_months)}", flush=True)
 
-        # 1. 自动检查近期未批阅周报（startTime >= 2026-10-26 且 state == 0）是否缺失问卷并原位补填
+        # 1. 自动检查近期未批阅周报（startTime >= report_start_date 且 state == 0）是否缺失问卷并原位补填
         for item in hist_weeks:
             st = (item.get("startTime") or "")[:10]
             rid = item.get("reportId")
             w_label = item.get("weeks") or item.get("title") or rid
-            if st >= "2026-10-26" and rid and item.get("state") in (0, None):
+            if st >= report_start_date and rid and item.get("state") in (0, None):
                 status, msg = update_report_survey_if_missing(token, user_id, rid, form_type=8)
                 if status == "updated":
                     results.append(f"周报【{w_label}】问卷补填: {msg}")
@@ -565,7 +572,7 @@ def auto_manage_reports(user, token, user_id):
         for w in open_weeks_data:
             w_start = w.get("startTime", "")
             w_start_date = w_start[:10]
-            if w_start_date and w_start_date >= "2026-10-26" and w_start_date not in submitted_week_starts:
+            if w_start_date and w_start_date >= report_start_date and w_start_date not in submitted_week_starts:
                 unsubmitted_weeks.append(w)
 
         unsubmitted_weeks.sort(key=lambda x: x.get("startTime", ""))
@@ -600,9 +607,11 @@ def auto_manage_reports(user, token, user_id):
                 user_week_index += 1
                 time.sleep(1)
 
-        # 3. 动态补齐/延续月报（从 2026-10 至当前年月，自动跳过已提交月份）
+        # 3. 动态补齐/延续月报（支持 REPORT_START_MONTH 覆盖，默认基于已提交最新月份或当月）
         current_ym = datetime.now(shanghai_tz).strftime("%Y-%m")
-        all_target_months = _generate_month_range("2026-10", current_ym) if current_ym >= "2026-10" else []
+        default_month_start = max(submitted_months) if submitted_months else current_ym
+        report_start_month = (os.getenv("REPORT_START_MONTH") or "").strip() or default_month_start
+        all_target_months = _generate_month_range(report_start_month, current_ym) if current_ym >= report_start_month else []
         unsubmitted_months = [ym for ym in all_target_months if ym not in submitted_months]
         print(f"[REPORT_MANAGER] 待新提交的月报数量: {len(unsubmitted_months)} 篇 ({unsubmitted_months})", flush=True)
 

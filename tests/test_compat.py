@@ -125,7 +125,7 @@ class TestCompatAdapter(unittest.TestCase):
         mock_session_2 = MagicMock()
         mock_session_2.post.side_effect = [resp_ok]
 
-        user = {"phone": "13800138000", "city": "西安市", "area": "雁塔区", "desc": ""}
+        user = {"phone": "13800138000", "city": "杭州市", "area": "西湖区", "desc": ""}
         with (
             patch("modules.save_user_info.requests.Session", side_effect=[mock_session_1, mock_session_2]),
             patch("modules.save_user_info.time.sleep"),
@@ -139,16 +139,21 @@ class TestCompatAdapter(unittest.TestCase):
                 userId="1001",
                 token="tok",
                 planId="plan1",
-                province="陕西省",
+                province="浙江省",
                 address="测试地址",
                 signType="END",
-                latitude="34.270681",
-                longitude="108.432481",
+                latitude="30.274085",
+                longitude="120.155070",
             )
 
         self.assertIs(res, resp_ok)
         self.assertIn("2026-11-29 18:00:00", res_text)
         mock_session_1.close.assert_called_once()
+
+    def test_send_email_skips_when_unconfigured(self):
+        for k in ("SMTP_PASSWORD", "SMTP_USER", "SMTP_RECIPIENT"):
+            os.environ.pop(k, None)
+        self.assertFalse(gongxueyun_auto.send_email("subject", "body"))
 
 if __name__ == "__main__":
     unittest.main()

@@ -133,18 +133,22 @@ def setup_proxy():
         except Exception as e:
             print(f"[NET_PATCH_WARN] 物理网卡补丁载入提示: {e}")
 
-def send_email(subject, content, recipient="jule85610@gmail.com"):
-    smtp_password = os.getenv("SMTP_PASSWORD")
-    smtp_user = os.getenv("SMTP_USER", "jule85610@gmail.com")
-    smtp_server = os.getenv("SMTP_SERVER", "smtp.gmail.com")
+def send_email(subject, content, recipient=None):
+    """
+    通过 SMTP 发送邮件通知（发件人、收件人与服务器均从环境变量读取，未配置时安全跳过）
+    """
+    smtp_password = (os.getenv("SMTP_PASSWORD") or "").strip()
+    smtp_user = (os.getenv("SMTP_USER") or "").strip()
+    smtp_recipient = (recipient or os.getenv("SMTP_RECIPIENT") or smtp_user).strip()
+    smtp_server = (os.getenv("SMTP_SERVER") or "smtp.gmail.com").strip()
     smtp_port = int(os.getenv("SMTP_PORT", "465"))
-    if not smtp_password:
-        print(f"[CLOCK_API_RAW] SMTP_PASSWORD not provided. Email notification to {recipient} skipped.")
+    if not smtp_password or not smtp_user or not smtp_recipient:
+        print("[CLOCK_API_RAW] SMTP credentials or recipient not configured. Email notification skipped.")
         return False
     try:
         msg = MIMEText(content, 'plain', 'utf-8')
         msg['From'] = Header(smtp_user, 'utf-8')
-        msg['To'] = Header(recipient, 'utf-8')
+        msg['To'] = Header(smtp_recipient, 'utf-8')
         msg['Subject'] = Header(subject, 'utf-8')
         if smtp_port == 465:
             server = smtplib.SMTP_SSL(smtp_server, smtp_port)
@@ -152,9 +156,9 @@ def send_email(subject, content, recipient="jule85610@gmail.com"):
             server = smtplib.SMTP(smtp_server, smtp_port)
             server.starttls()
         server.login(smtp_user, smtp_password)
-        server.sendmail(smtp_user, [recipient], msg.as_string())
+        server.sendmail(smtp_user, [smtp_recipient], msg.as_string())
         server.quit()
-        print(f"[CLOCK_API_RAW] Email successfully sent to {recipient}")
+        print("[CLOCK_API_RAW] Email notification sent successfully.")
         return True
     except Exception as e:
         print(f"[CLOCK_API_RAW] Email send error: {e}")
@@ -264,7 +268,7 @@ def main():
     compat_adapter.notify_all("工学云打卡与周月报通知", notify_content)
 
     email_subject = "工学云需要安全验证提醒" if auth_notice else "工学云自动打卡与报告结果通知"
-    send_email(email_subject, notify_content, recipient="jule85610@gmail.com")
+    send_email(email_subject, notify_content)
 
     # 3. 自动清理与归档已超时的历史 Issue，保持仓库看板清爽干净
     try:

@@ -16,3 +16,9 @@ cv2/
 *.png
 !user.json.example
 !requirements.txt
+findings.md
+progress.md
+task_plan.md
+.env
+out_register_no.txt
+session_cache.json

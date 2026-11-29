@@ -117,7 +117,22 @@ def dispatch_cloud_notice(out_no, reg_url, sign_type="打卡", is_refresh=False)
             pp_url = "https://www.pushplus.plus/send"
             encoded_url = urllib.parse.quote(reg_url)
             alipay_ds_url = f"https://ds.alipay.com/?scheme={encoded_url}"
-            pages_jump_url = f"https://lele050505.github.io/GongXueYunPass/jump.html?url={encoded_url}"
+            pages_base = (os.getenv("PAGES_JUMP_BASE_URL") or "").strip().rstrip("/")
+            if not pages_base:
+                gh_repo_env = (os.getenv("GITHUB_REPOSITORY") or "").strip()
+                if "/" in gh_repo_env:
+                    gh_owner, gh_name = gh_repo_env.split("/", 1)
+                    pages_base = f"https://{gh_owner}.github.io/{gh_name}/jump.html"
+            pages_jump_html = ""
+            if pages_base:
+                pages_jump_url = f"{pages_base}?url={encoded_url}"
+                pages_jump_html = (
+                    f"<div style='background:#fffbe6;border:1px solid #ffe58f;border-radius:8px;padding:10px 12px;margin:12px 0;font-size:13px;color:#ad6800;text-align:left;'>"
+                    f"  <b>📌 备用跳转（中转页）：</b><br>"
+                    f"  <a href='{pages_jump_url}'>👉 点此前往打卡中转页</a><br>"
+                    f"  若微信提示被拦截，只需点击右上角 <b>【···】</b> 选择 <b>【在浏览器打开】</b> 即可秒进支付宝！"
+                    f"</div>"
+                )
             refresh_badge = "（已自动续期最新链接）" if is_refresh else ""
             content_html = (
                 f"<h3>工学云{sign_type}安全核验提醒{refresh_badge}</h3>"
@@ -125,11 +140,7 @@ def dispatch_cloud_notice(out_no, reg_url, sign_type="打卡", is_refresh=False)
                 f"<div style='background:#f0f5ff;border:1px solid #adc6ff;border-radius:10px;padding:14px;margin:12px 0;text-align:center;'>"
                 f"  <a href='{alipay_ds_url}' style='display:inline-block;background:#1677ff;color:#ffffff;font-size:16px;font-weight:bold;padding:12px 24px;border-radius:24px;text-decoration:none;'>👉 点击直跳支付宝刷脸</a>"
                 f"</div>"
-                f"<div style='background:#fffbe6;border:1px solid #ffe58f;border-radius:8px;padding:10px 12px;margin:12px 0;font-size:13px;color:#ad6800;text-align:left;'>"
-                f"  <b>📌 备用跳转（中转页）：</b><br>"
-                f"  <a href='{pages_jump_url}'>👉 点此前往打卡中转页</a><br>"
-                f"  若微信提示被拦截，只需点击右上角 <b>【···】</b> 选择 <b>【在浏览器打开】</b> 即可秒进支付宝！"
-                f"</div>"
+                f"{pages_jump_html}"
                 f"<p style='font-size:12px;color:#8c8c8c;'>最新单号: {out_no}<br>如超 5 分钟未刷脸，云端会自动刷新链接。请随时点击最新一条通知完成刷脸，刷脸后数秒内自动打卡入库。</p>"
             )
             r = requests.post(pp_url, json={
