@@ -3,6 +3,7 @@ from modules.get_plan_id import get_plan_id
 from modules.get_login_token import get_token
 from modules.crypto_aes import create_sign
 from modules.check_sign_in import check_sign
+from modules.checkin_state import TokenExpiredError
 from modules.save_user_info import save_user_info
 from datetime import datetime, timezone, timedelta
 from modules.load_config import dprint
@@ -66,11 +67,32 @@ def send_sign_in(user_info, timeout):
         userId = userInfo["userId"]
         token = userInfo["token"]
         sign_info = create_sign(userId + "student")
-        planId = get_plan_id(user_info, token, sign_info)
         signType = inferred_sign_type
+
+        def _query_plan_and_signed():
+            pid = get_plan_id(user_info, token, sign_info)
+            signed = check_sign(token, signType, userId=userId, sign_info=sign_info)
+            return pid, signed
+
+        try:
+            planId, already_signed = _query_plan_and_signed()
+        except Exception as auth_err:
+            err_str = str(auth_err)
+            if isinstance(auth_err, TokenExpiredError) or "token失效" in err_str or "401" in err_str:
+                print(f"{user_info_prefix} [SESSION] 查询计划或打卡记录时 token 失效，自动刷新凭证后重试...", flush=True)
+                refreshed = get_token(user_info, force_refresh=True)
+                if not refreshed or not isinstance(refreshed, dict) or not refreshed.get("token") or not refreshed.get("userId"):
+                    raise RuntimeError("Token失效后强制刷新登录失败") from auth_err
+                userId = refreshed["userId"]
+                token = refreshed["token"]
+                sign_info = create_sign(userId + "student")
+                planId, already_signed = _query_plan_and_signed()
+            else:
+                raise
+
         # 检查是否已经打过卡，避免重复打卡
         force_checkin = os.environ.get("FORCE_CHECKIN", "").strip().lower() in ["1", "true", "yes"]
-        if check_sign(token, signType, userId=userId, sign_info=sign_info) and not RepeatCheckIn and not force_checkin:
+        if already_signed and not RepeatCheckIn and not force_checkin:
             msg_skipped = f"{user_info_prefix}今日已打过{sign_type_mapping[signType]}卡，无需重复打卡（任务正常跳过）。"
             dprint(f"{user_info_prefix}")
             print(f"已打过{sign_type_mapping[signType]}卡, 任务跳过。\n")

@@ -222,6 +222,7 @@ def submit_reports(users):
 
     from modules.get_login_token import get_token
     from modules.report_manager import auto_manage_reports
+    from modules.checkin_state import TokenExpiredError
 
     all_results = []
     for idx, user in enumerate(enabled_users):
@@ -229,7 +230,18 @@ def submit_reports(users):
         try:
             userInfo = get_token(user)
             if userInfo and userInfo.get("token") and userInfo.get("userId"):
-                res = auto_manage_reports(user, userInfo["token"], userInfo["userId"])
+                try:
+                    res = auto_manage_reports(user, userInfo["token"], userInfo["userId"])
+                except TokenExpiredError as tok_err:
+                    print(
+                        f"[REPORT_SUBMIT] [{label}] 检测到 token 失效 ({tok_err})，正在强制刷新登录凭证并重试周月报管理...",
+                        flush=True,
+                    )
+                    userInfo = get_token(user, force_refresh=True)
+                    if userInfo and userInfo.get("token") and userInfo.get("userId"):
+                        res = auto_manage_reports(user, userInfo["token"], userInfo["userId"])
+                    else:
+                        res = {"status": "error", "message": "刷新登录凭证未返回有效 token/userId"}
                 all_results.append({"user": label, **res})
             else:
                 all_results.append({"user": label, "status": "error", "message": "登录未返回有效 token/userId，跳过周月报提交"})

@@ -9,6 +9,9 @@ from datetime import datetime, timezone, timedelta
 from modules.crypto_aes import create_sign, aes_encrypt
 from modules.get_plan_id import get_plan_id
 from modules.ai_report_generator import generate_report_content
+from modules.checkin_state import TokenExpiredError, is_token_expired_response
+
+_is_token_expired = is_token_expired_response
 
 shanghai_tz = timezone(timedelta(hours=8))
 BASE_URL = "https://api.moguding.net:9000"
@@ -88,8 +91,10 @@ def get_job_info(user, token, plan_id, sign_info):
     }
     try:
         t_now = aes_encrypt(str(int(time.time() * 1000)))
-        res = requests.post(url, json={"planId": plan_id, "t": t_now}, headers=headers, verify=False, timeout=10)
+        res = requests.post(url, json={"planId": plan_id, "t": t_now}, headers=headers, verify=False, timeout=15)
         res_json = res.json()
+        if _is_token_expired(res_json):
+            raise TokenExpiredError(res_json.get("msg", "token失效"))
         if res_json.get("code") == 200:
             data = res_json.get("data")
             if isinstance(data, dict):
@@ -101,6 +106,8 @@ def get_job_info(user, token, plan_id, sign_info):
                 job_id = item.get("jobId") or item.get("id")
                 student_id = item.get("studentId")
                 return job_id, student_id, item
+    except TokenExpiredError:
+        raise
     except Exception as e:
         print(f"[REPORT_JOB_WARN] 获取岗位信息异常: {e}", flush=True)
     return None, None, {}
@@ -115,8 +122,10 @@ def get_report_form_fields(token, user_id, form_type):
     headers = _build_headers(token, user_id, sign)
     try:
         t_now = aes_encrypt(str(int(time.time() * 1000)))
-        res = requests.post(url, json={"formType": form_type, "t": t_now}, headers=headers, verify=False, timeout=10)
+        res = requests.post(url, json={"formType": form_type, "t": t_now}, headers=headers, verify=False, timeout=15)
         res_json = res.json()
+        if _is_token_expired(res_json):
+            raise TokenExpiredError(res_json.get("msg", "token失效"))
         if res_json.get("code") == 200:
             data = res_json.get("data") or {}
             raw_fields = data.get("formFieldDtoList") or []
@@ -128,6 +137,8 @@ def get_report_form_fields(token, user_id, form_type):
             return filled
         else:
             print(f"[REPORT_SURVEY_WARN] 拉取问卷模板 (formType={form_type}) 返回: code={res_json.get('code')}, msg={res_json.get('msg')}", flush=True)
+    except TokenExpiredError:
+        raise
     except Exception as e:
         print(f"[REPORT_SURVEY_WARN] 拉取问卷模板异常: {e}", flush=True)
     return []
@@ -149,8 +160,10 @@ def update_report_survey_if_missing(token, user_id, report_id, form_type=8):
             json={"reportId": report_id, "formType": form_type, "t": t_now},
             headers=headers_std,
             verify=False,
-            timeout=10,
+            timeout=15,
         ).json()
+        if _is_token_expired(info_res):
+            raise TokenExpiredError(info_res.get("msg", "token失效"))
         if info_res.get("code") != 200:
             return "failed", f"查询详情失败: {info_res.get('msg')}"
 
@@ -218,8 +231,10 @@ def update_report_survey_if_missing(token, user_id, report_id, form_type=8):
                     json=payload,
                     headers=_build_headers(token, user_id, s_val),
                     verify=False,
-                    timeout=10,
+                    timeout=15,
                 ).json()
+                if _is_token_expired(up_res):
+                    raise TokenExpiredError(up_res.get("msg", "token失效"))
                 code = up_res.get("code")
                 msg = str(up_res.get("msg", ""))
                 last_msg = msg
@@ -227,6 +242,8 @@ def update_report_survey_if_missing(token, user_id, report_id, form_type=8):
                 if code == 200:
                     return "updated", "问卷已原位补填(全选第一项)"
         return "failed", f"原位更新失败({last_msg})，请在APP手动补选"
+    except TokenExpiredError:
+        raise
     except Exception as e:
         return "failed", f"补填问卷异常: {e}"
 
@@ -252,8 +269,10 @@ def get_submitted_history(token, user_id, plan_id, report_type="week"):
                 "planId": plan_id,
                 "t": t_now,
             }
-            res = requests.post(url, json=body, headers=headers, verify=False, timeout=10)
+            res = requests.post(url, json=body, headers=headers, verify=False, timeout=15)
             res_json = res.json()
+            if _is_token_expired(res_json):
+                raise TokenExpiredError(res_json.get("msg", "token失效"))
             if res_json.get("code") == 200:
                 rows = res_json.get("data") or []
                 if not isinstance(rows, list) or not rows:
@@ -263,8 +282,9 @@ def get_submitted_history(token, user_id, plan_id, report_type="week"):
                     break
                 curr_page += 1
             else:
-                print(f"[REPORT_HIST_INFO] 查询历史 {report_type} 返回: code={res_json.get('code')}, msg={res_json.get('msg')}", flush=True)
-                break
+                err_msg = f"查询历史 {report_type} 失败: code={res_json.get('code')}, msg={res_json.get('msg')}"
+                print(f"[REPORT_HIST_INFO] {err_msg}", flush=True)
+                raise RuntimeError(err_msg)
 
         print(f"[REPORT_HIST] 成功查询到已提交的 {report_type} 历史记录共 {len(all_rows)} 篇", flush=True)
         for idx, item in enumerate(all_rows[:5]):
@@ -273,8 +293,13 @@ def get_submitted_history(token, user_id, plan_id, report_type="week"):
             ym_str = item.get("yearmonth") or ""
             c_time = item.get("createTime") or ""
             print(f"  - [{report_type}#{idx+1}] 标题: {t_str}, 周次: {w_str}, 月份: {ym_str}, 提交时间: {c_time}", flush=True)
+    except TokenExpiredError:
+        raise
+    except RuntimeError:
+        raise
     except Exception as e:
         print(f"[REPORT_HIST_WARN] 查询历史报告异常: {e}", flush=True)
+        raise RuntimeError(f"查询历史 {report_type} 异常: {e}") from e
     return all_rows
 
 
@@ -296,8 +321,10 @@ def get_available_weeks(user, token, plan_id, sign_info):
     try:
         t_now = aes_encrypt(str(int(time.time() * 1000)))
         body = {"planId": plan_id, "t": t_now}
-        res = requests.post(url, json=body, headers=headers, verify=False, timeout=10)
+        res = requests.post(url, json=body, headers=headers, verify=False, timeout=15)
         res_json = res.json()
+        if _is_token_expired(res_json):
+            raise TokenExpiredError(res_json.get("msg", "token失效"))
         if res_json.get("code") == 200:
             data = res_json.get("data")
             if isinstance(data, list):
@@ -306,6 +333,8 @@ def get_available_weeks(user, token, plan_id, sign_info):
                 for k in ["list", "rows", "records", "weeks"]:
                     if isinstance(data.get(k), list):
                         return data[k]
+    except TokenExpiredError:
+        raise
     except Exception as e:
         print(f"[REPORT_WEEKS_WARN] 查询开放周次列表失败: {e}", flush=True)
     return []
@@ -461,13 +490,16 @@ def submit_single_report(
             for s_name, current_sign in signs_to_try:
                 headers = _build_headers(token, user_id, current_sign, device=device)
                 try:
-                    res = requests.post(api_url, json=p_data, headers=headers, verify=False, timeout=8)
+                    res = requests.post(api_url, json=p_data, headers=headers, verify=False, timeout=15)
                     res_json = res.json()
                     last_res = res_json
 
                     code = res_json.get("code")
                     msg = str(res_json.get("msg", ""))
                     print(f"[REPORT_TRY] [{title}] -> {endpoint_name} [{p_name}] ({s_name}): status={res.status_code}, code={code}, msg={msg}", flush=True)
+
+                    if _is_token_expired(res_json):
+                        raise TokenExpiredError(msg or "token失效")
 
                     if code == 200:
                         print(f"[REPORT_SUBMIT_SUCCESS] 🎉 报告 [{title}] 提交成功！通道: {endpoint_name}, 变体: {p_name}, 签名: {s_name}", flush=True)
@@ -476,6 +508,8 @@ def submit_single_report(
                     if "已经" in msg or "已存在" in msg or "重复" in msg:
                         print(f"[REPORT_SUBMIT_INFO] 报告提示已存在: {msg}", flush=True)
                         return res_json
+                except TokenExpiredError:
+                    raise
                 except Exception as e:
                     last_res = {"code": 500, "msg": str(e)}
 
@@ -513,6 +547,8 @@ def auto_manage_reports(user, token, user_id):
     3. 对未提交的开放周次及月份，自动拉取最新问卷模板（全选第一项）并延续序号准时提交。
     """
     results = []
+    has_failure = False
+    has_success = False
     try:
         sign_info = create_sign(str(user_id), "student")
         plan_id = get_plan_id(user, token, sign_info)
@@ -603,6 +639,11 @@ def auto_manage_reports(user, token, user_id):
                     form_fields=week_form_fields,
                 )
                 msg_res = sub_res.get("msg", "已处理")
+                sub_code = sub_res.get("code")
+                if sub_code == 200 or any(k in str(msg_res) for k in ("已经", "已存在", "重复")):
+                    has_success = True
+                else:
+                    has_failure = True
                 results.append(f"周报【{title}】({w_start[:10]}~{w_end[:10]}): {msg_res}")
                 user_week_index += 1
                 time.sleep(1)
@@ -638,15 +679,29 @@ def auto_manage_reports(user, token, user_id):
                     form_fields=month_form_fields,
                 )
                 m_msg = m_res.get("msg", "已处理")
+                m_code = m_res.get("code")
+                if m_code == 200 or any(k in str(m_msg) for k in ("已经", "已存在", "重复")):
+                    has_success = True
+                else:
+                    has_failure = True
                 results.append(f"月报【{m_title}】: {m_msg}")
                 time.sleep(1)
 
+    except TokenExpiredError:
+        raise
     except Exception as e:
+        has_failure = True
         print(f"[REPORT_MANAGER_ERROR] 自动管理周月报异常: {e}", flush=True)
         results.append(f"报告自动处理异常: {e}")
 
     summary_msg = "；".join(results) if results else "全部周报/月报及问卷均已处于最新完整状态。"
+    if has_failure and has_success:
+        final_status = "partial_success"
+    elif has_failure:
+        final_status = "error"
+    else:
+        final_status = "success"
     print(f"\n[REPORT_MANAGER] ==========================================", flush=True)
-    print(f"[REPORT_MANAGER] 最终报告处理概况: {summary_msg}", flush=True)
+    print(f"[REPORT_MANAGER] 最终报告处理概况 ({final_status}): {summary_msg}", flush=True)
     print(f"[REPORT_MANAGER] ==========================================", flush=True)
-    return {"status": "success", "message": summary_msg}
+    return {"status": final_status, "message": summary_msg}

@@ -1,5 +1,6 @@
 import os
 import json
+import time
 import tempfile
 import importlib
 import unittest
@@ -8,7 +9,15 @@ from unittest.mock import MagicMock, patch
 import requests
 import compat_adapter
 import gongxueyun_auto
-from modules import save_user_info, holiday_filter, get_login_token, checkin_state, send_sign_in
+from modules import (
+    save_user_info,
+    holiday_filter,
+    get_login_token,
+    checkin_state,
+    send_sign_in,
+    report_manager,
+    check_sign_in,
+)
 
 class TestCompatAdapter(unittest.TestCase):
     def setUp(self):
@@ -349,6 +358,105 @@ class TestCompatAdapter(unittest.TestCase):
             state_saved = checkin_state.load_checkin_state(state_file=os.environ["CHECKIN_STATE_FILE"])
             today_key = datetime.now(checkin_state.SHANGHAI_TZ).strftime("%Y-%m-%d")
             self.assertTrue(state_saved["days"][today_key]["START"]["ok"])
+
+    def test_report_history_401_and_network_error_do_not_return_empty(self):
+        resp_401 = MagicMock()
+        resp_401.json.return_value = {"code": 401, "msg": "token失效"}
+        with patch("modules.report_manager.requests.post", return_value=resp_401):
+            with self.assertRaises(checkin_state.TokenExpiredError):
+                report_manager.get_submitted_history("bad_tok", "u1", "p1", "week")
+
+        with patch("modules.report_manager.requests.post", side_effect=requests.exceptions.Timeout("read timeout")):
+            with self.assertRaises(RuntimeError):
+                report_manager.get_submitted_history("bad_tok", "u1", "p1", "week")
+
+    def test_submit_single_report_stops_immediately_on_401(self):
+        resp_401 = MagicMock(status_code=200)
+        resp_401.json.return_value = {"code": 401, "msg": "token失效"}
+        user = {"address": "测试地址", "latitude": "34.2", "longitude": "108.9"}
+        with patch("modules.report_manager.requests.post", return_value=resp_401) as mock_post:
+            with self.assertRaises(checkin_state.TokenExpiredError):
+                report_manager.submit_single_report(
+                    user, "bad_tok", "u1", "p1", "j1", "s1",
+                    "month", "12月份实习月报总结", "正文",
+                    yearmonth="2026-12",
+                    start_time="2026-12-01 00:00:00",
+                    end_time="2026-12-31 23:59:59",
+                    form_fields=[],
+                )
+        self.assertEqual(mock_post.call_count, 1)
+
+    def test_submit_reports_auto_refreshes_on_token_expired(self):
+        users = [{"phone": "13800138000", "enable": True, "remark": "Test"}]
+        with (
+            patch("modules.get_login_token.get_token", side_effect=[
+                {"token": "expired_tok", "userId": "u1"},
+                {"token": "fresh_tok", "userId": "u1"},
+            ]) as mock_get_tok,
+            patch("modules.report_manager.auto_manage_reports", side_effect=[
+                checkin_state.TokenExpiredError("token失效"),
+                {"status": "success", "message": "ok"},
+            ]) as mock_manage,
+        ):
+            res = gongxueyun_auto.submit_reports(users)
+
+        self.assertEqual(res["status"], "success")
+        self.assertEqual(mock_get_tok.call_count, 2)
+        self.assertTrue(mock_get_tok.call_args_list[1].kwargs.get("force_refresh"))
+        self.assertEqual(mock_manage.call_args_list[1].args[1], "fresh_tok")
+
+    def test_session_cache_respects_soft_ttl(self):
+        os.environ["SESSION_CACHE_TTL"] = "600"
+        stale_cached = {"token": "old_tok", "userId": "u1", "cached_at": int(time.time()) - 3600}
+        user = {"phone": "13800138000", "password": "pwd"}
+        fake_login_json = {"data": "encrypted_payload"}
+        decrypted_user = json.dumps({"token": "new_tok", "userId": "u1"})
+        with (
+            patch("modules.get_login_token.load_cached_session", return_value=stale_cached),
+            patch("modules.get_login_token.check_token_alive") as mock_alive,
+            patch("modules.get_login_token.pass_captcha", return_value="cap"),
+            patch("modules.get_login_token._post_request", return_value=fake_login_json),
+            patch("modules.get_login_token.aes_decrypt", return_value=decrypted_user),
+            patch("modules.get_login_token.save_cached_session"),
+        ):
+            res = get_login_token.get_token(user)
+
+        mock_alive.assert_not_called()
+        self.assertEqual(res["token"], "new_tok")
+
+    def test_check_sign_401_triggers_send_sign_in_force_refresh(self):
+        user = {
+            "phone": "13800138000",
+            "password": "pwd",
+            "remark": "Test",
+            "province": "陕西省",
+            "address": "测试地址",
+            "latitude": "34.265",
+            "longitude": "108.954",
+        }
+        resp_401 = MagicMock()
+        resp_401.json.return_value = {"code": 401, "msg": "token失效"}
+        today_str = datetime.now(check_sign_in.shanghai_tz).strftime("%Y-%m-%d 09:17:00")
+        resp_ok = MagicMock()
+        resp_ok.json.return_value = {"code": 200, "data": [{"type": "START", "createTime": today_str}]}
+
+        send_sign_in.global_sign_results.clear()
+        send_sign_in.global_sign_outcomes.clear()
+        os.environ["SIGN_TYPE"] = "START"
+        os.environ["FORCE_CHECKIN"] = "false"
+        with (
+            patch("modules.send_sign_in.get_token", side_effect=[
+                {"token": "expired_tok", "userId": "u1"},
+                {"token": "fresh_tok", "userId": "u1"},
+            ]) as mock_get_tok,
+            patch("modules.send_sign_in.get_plan_id", return_value="plan1"),
+            patch("modules.check_sign_in.requests.post", side_effect=[resp_401, resp_ok]),
+        ):
+            send_sign_in.send_sign_in(user, 10)
+
+        self.assertEqual(mock_get_tok.call_count, 2)
+        self.assertTrue(mock_get_tok.call_args_list[1].kwargs.get("force_refresh"))
+        self.assertEqual(send_sign_in.global_sign_outcomes[0]["status"], "already_signed")
 
 if __name__ == "__main__":
     unittest.main()

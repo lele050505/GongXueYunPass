@@ -2,6 +2,7 @@ import time
 import requests
 from modules.load_config import dprint
 from modules.crypto_aes import create_sign, aes_encrypt
+from modules.checkin_state import TokenExpiredError, is_token_expired_response
 from datetime import datetime, timezone, timedelta
 
 shanghai_tz = timezone(timedelta(hours=8))
@@ -34,21 +35,27 @@ def check_sign(check_sign_token, sign_type, userId=None, sign_info=None):
         headers["sign"] = create_sign(str(userId) + "student")
 
     try:
-        response = requests.post(check_sign_url, json=data, headers=headers, verify=False, timeout=10)
+        response = requests.post(check_sign_url, json=data, headers=headers, verify=False, timeout=15)
         response_data = response.json()
     except Exception as e:
-        dprint(f"查询打卡记录网络异常: {e}")
+        print(f"[CHECK_SIGN_WARN] 查询打卡记录网络异常: {e}", flush=True)
         return False
+
+    if is_token_expired_response(response_data):
+        raise TokenExpiredError(response_data.get("msg", "token失效"))
 
     # 检查是否有过当天的同类型打卡记录
     if not isinstance(response_data, dict) or 'data' not in response_data or not response_data['data']:
+        print(f"[CHECK_SIGN] 今日({today_prefix})暂无 {sign_type} 打卡记录", flush=True)
         return False
     for record in response_data["data"]:
         rec_time = str(record.get("createTime", ""))
         if record.get("type") == sign_type and (not rec_time or rec_time.startswith(today_prefix)):
             # 当天已打过该类型卡
+            print(f"[CHECK_SIGN] 服务端确认今日({today_prefix})已存在 {sign_type} 打卡记录 (createTime={rec_time})", flush=True)
             return True
     # 没打过卡
+    print(f"[CHECK_SIGN] 今日({today_prefix})尚未查询到 {sign_type} 打卡记录", flush=True)
     return False
 
 

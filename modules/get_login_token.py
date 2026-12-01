@@ -6,6 +6,20 @@ from typing import Optional
 
 APP_VERSION = "5.44.6"
 DART_USER_AGENT = "Dart/3.7 (dart:io)"
+DEFAULT_SESSION_CACHE_TTL = 12 * 3600
+
+
+def _get_session_cache_ttl() -> int:
+    """获取会话缓存安全复用有效期（秒），默认 12 小时"""
+    raw = os.environ.get("SESSION_CACHE_TTL", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val >= 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_SESSION_CACHE_TTL
 
 request_headers = {
     "user-agent": DART_USER_AGENT,
@@ -110,7 +124,17 @@ def get_token(user, force_refresh=False):
         if cached:
             token = cached.get("token")
             userId = cached.get("userId")
-            if token and userId and check_token_alive(token, userId):
+            ttl = _get_session_cache_ttl()
+            cached_at = cached.get("cached_at")
+            is_stale = False
+            if cached_at is not None:
+                try:
+                    is_stale = (time.time() - float(cached_at)) > ttl
+                except (TypeError, ValueError):
+                    is_stale = False
+            if is_stale:
+                print(f"[SESSION] 本地缓存凭证已超过安全复用时长 ({ttl}s)，主动刷新登录凭证", flush=True)
+            elif token and userId and check_token_alive(token, userId):
                 print(f"[SESSION] 复用本地长效登录凭证 (固定设备ID: {get_device_id(user)[:8]}***，免滑块登录)")
                 return cached
             else:

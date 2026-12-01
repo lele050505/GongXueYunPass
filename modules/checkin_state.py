@@ -19,6 +19,19 @@ SIGN_TYPE_CN = {
 RETENTION_DAYS = 7
 
 
+class TokenExpiredError(Exception):
+    """工学云登录凭证已过期（code=401 或 token失效），需要刷新后重试"""
+
+
+def is_token_expired_response(res_json) -> bool:
+    """判断接口响应 JSON 是否表示登录凭证失效"""
+    if not isinstance(res_json, dict):
+        return False
+    code = res_json.get("code")
+    msg = str(res_json.get("msg", ""))
+    return code == 401 or "token失效" in msg or "重新登录" in msg
+
+
 def _now_shanghai(now=None) -> datetime:
     """返回上海时区的当前时间"""
     if now is None:
