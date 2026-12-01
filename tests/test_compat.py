@@ -3,12 +3,12 @@ import json
 import tempfile
 import importlib
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from unittest.mock import MagicMock, patch
 import requests
 import compat_adapter
 import gongxueyun_auto
-from modules import save_user_info, holiday_filter, get_login_token
+from modules import save_user_info, holiday_filter, get_login_token, checkin_state, send_sign_in
 
 class TestCompatAdapter(unittest.TestCase):
     def setUp(self):
@@ -225,6 +225,130 @@ class TestCompatAdapter(unittest.TestCase):
             import index
             importlib.reload(index)
             mock_run.assert_not_called()
+
+    def test_fallback_gate_skips_after_primary_success_and_runs_for_end(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = os.path.join(tmpdir, "checkin_state.json")
+            now = datetime(2026, 12, 1, 9, 20, tzinfo=checkin_state.SHANGHAI_TZ)
+            checkin_state.record_checkin_result(
+                "START", ok=True, detail="上班打卡成功", run_id="1001", now=now, state_file=state_path
+            )
+
+            should_run, is_fb, _ = checkin_state.should_run_fallback(
+                "13 3 * * *", "schedule", now=now, state_file=state_path
+            )
+            self.assertFalse(should_run)
+            self.assertTrue(is_fb)
+
+            should_end, is_end_fb, _ = checkin_state.should_run_fallback(
+                "23 11 * * *", "schedule", now=now, state_file=state_path
+            )
+            self.assertTrue(should_end)
+            self.assertTrue(is_end_fb)
+
+    def test_fallback_gate_runs_when_primary_failed_or_missing(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = os.path.join(tmpdir, "checkin_state.json")
+            now = datetime(2026, 12, 1, 11, 13, tzinfo=checkin_state.SHANGHAI_TZ)
+
+            should_missing, is_fb_missing, _ = checkin_state.should_run_fallback(
+                "13 3 * * *", "schedule", now=now, state_file=state_path
+            )
+            self.assertTrue(should_missing)
+            self.assertTrue(is_fb_missing)
+
+            checkin_state.record_checkin_result(
+                "START", ok=False, detail="304超时", run_id="1002", now=now, state_file=state_path
+            )
+            should_fail, is_fb_fail, _ = checkin_state.should_run_fallback(
+                "13 3 * * *", "schedule", now=now, state_file=state_path
+            )
+            self.assertTrue(should_fail)
+            self.assertTrue(is_fb_fail)
+
+    def test_fallback_gate_always_runs_for_primary_and_manual(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = os.path.join(tmpdir, "checkin_state.json")
+            now = datetime(2026, 12, 1, 17, 17, tzinfo=checkin_state.SHANGHAI_TZ)
+            checkin_state.record_checkin_result(
+                "START", ok=True, detail="成功", now=now, state_file=state_path
+            )
+
+            should_primary, is_fb_primary, _ = checkin_state.should_run_fallback(
+                "17 1,9 * * *", "schedule", now=now, state_file=state_path
+            )
+            self.assertTrue(should_primary)
+            self.assertFalse(is_fb_primary)
+
+            should_manual, is_fb_manual, _ = checkin_state.should_run_fallback(
+                "13 3 * * *", "workflow_dispatch", now=now, state_file=state_path
+            )
+            self.assertTrue(should_manual)
+            self.assertFalse(is_fb_manual)
+
+    def test_fallback_gate_skips_on_recorded_holiday(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = os.path.join(tmpdir, "checkin_state.json")
+            now = datetime(2026, 12, 6, 9, 17, tzinfo=checkin_state.SHANGHAI_TZ)
+            checkin_state.record_holiday_skip(reason="周日休息", now=now, state_file=state_path)
+
+            should_run, is_fb, _ = checkin_state.should_run_fallback(
+                "13 3 * * *", "schedule", now=now, state_file=state_path
+            )
+            self.assertFalse(should_run)
+            self.assertTrue(is_fb)
+
+    def test_state_retention_and_success_protection(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = os.path.join(tmpdir, "checkin_state.json")
+            old_day = datetime(2026, 11, 20, 9, 17, tzinfo=checkin_state.SHANGHAI_TZ)
+            today = datetime(2026, 12, 1, 9, 17, tzinfo=checkin_state.SHANGHAI_TZ)
+
+            checkin_state.record_checkin_result("START", ok=True, now=old_day, state_file=state_path)
+            checkin_state.record_checkin_result("START", ok=True, detail="首次成功", now=today, state_file=state_path)
+            checkin_state.record_checkin_result("START", ok=False, detail="误触发失败", now=today + timedelta(minutes=1), state_file=state_path)
+
+            loaded = checkin_state.load_checkin_state(state_file=state_path)
+            self.assertNotIn("2026-11-20", loaded["days"])
+            self.assertTrue(loaded["days"]["2026-12-01"]["START"]["ok"])
+            self.assertEqual(loaded["days"]["2026-12-01"]["START"]["detail"], "首次成功")
+
+    def test_fallback_already_signed_silently_skips_reports_and_notify(self):
+        os.environ["IS_FALLBACK_RUN"] = "true"
+        os.environ["SIGN_TYPE"] = "START"
+        os.environ.pop("PROXY_URL", None)
+        os.environ.pop("PROXY_API_URL", None)
+
+        fake_users = [{"phone": "13800138000", "enable": True}]
+
+        def fake_send_threading(users):
+            send_sign_in.global_sign_outcomes.clear()
+            send_sign_in.global_sign_outcomes.append(
+                {"sign_type": "START", "status": "already_signed", "detail": "服务端确认今日已打卡"}
+            )
+            return ["已跳过"]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            os.environ["CHECKIN_STATE_FILE"] = os.path.join(tmpdir, "checkin_state.json")
+            with (
+                patch("modules.holiday_filter.check_workday_status", return_value=(True, "工作日")),
+                patch("gongxueyun_auto.setup_proxy"),
+                patch("gongxueyun_auto.compat_adapter.ensure_user_env"),
+                patch("gongxueyun_auto.load_config", return_value=fake_users),
+                patch("gongxueyun_auto.send_sign_in_threading", side_effect=fake_send_threading),
+                patch("gongxueyun_auto.submit_reports") as mock_reports,
+                patch("gongxueyun_auto.compat_adapter.notify_all") as mock_notify,
+                patch("gongxueyun_auto.send_email") as mock_email,
+            ):
+                res = gongxueyun_auto.run_task(mode="auto")
+
+            mock_reports.assert_not_called()
+            mock_notify.assert_not_called()
+            mock_email.assert_not_called()
+            self.assertEqual(res["report"]["status"], "skipped")
+            state_saved = checkin_state.load_checkin_state(state_file=os.environ["CHECKIN_STATE_FILE"])
+            today_key = datetime.now(checkin_state.SHANGHAI_TZ).strftime("%Y-%m-%d")
+            self.assertTrue(state_saved["days"][today_key]["START"]["ok"])
 
 if __name__ == "__main__":
     unittest.main()

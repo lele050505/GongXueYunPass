@@ -22,3 +22,4 @@ task_plan.md
 .env
 out_register_no.txt
 session_cache.json
+checkin_state.json

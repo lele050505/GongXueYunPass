@@ -1,8 +1,14 @@
+import os
 import threading
 from datetime import datetime, timezone, timedelta
 from modules.msg_pusher import push_to_pushplus
 from modules.load_config import dprint
-from modules.send_sign_in import send_sign_in, global_sign_results, gmt_time
+from modules.send_sign_in import (
+    send_sign_in,
+    global_sign_results,
+    global_sign_outcomes,
+    gmt_time,
+)
 
 shanghai_tz = timezone(timedelta(hours=8))
 
@@ -10,6 +16,7 @@ shanghai_tz = timezone(timedelta(hours=8))
 # 并发签到
 def send_sign_in_threading(users):
     global_sign_results.clear()
+    global_sign_outcomes.clear()
     threads = []
     for user in users:
         if not user["enable"]:
@@ -21,6 +28,16 @@ def send_sign_in_threading(users):
     # 等待所有线程完成
     for thread in threads:
         thread.join()
+
+    # 若为二次兜底任务且服务端复核全部账号今日均已打过卡，静默跳过重复 PushPlus 推送
+    is_fallback = os.environ.get("IS_FALLBACK_RUN", "").strip().lower() in ("1", "true", "yes")
+    if (
+        is_fallback
+        and global_sign_outcomes
+        and all(item.get("status") == "already_signed" for item in global_sign_outcomes)
+    ):
+        print("[FALLBACK] 服务端复核全部账号今日均已打卡，静默跳过重复推送", flush=True)
+        return list(global_sign_results)
 
     # 统一推送消息
     push_messages = {}

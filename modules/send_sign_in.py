@@ -16,6 +16,8 @@ gmt_time = datetime.now(shanghai_tz)
 sign_type_mapping = {"START": "上班", "END": "下班"}
 # 收集所有线程签到结果
 global_sign_results = []
+# 收集结构化签到状态（不含个人隐私），供状态持久化与兜底门禁判断
+global_sign_outcomes = []
 # 覆盖打卡，设置为True会导致每次运行都不检查签到历史从而重复签到，用于测试环境调试
 RepeatCheckIn = False
 
@@ -28,6 +30,8 @@ def send_sign_in(user_info, timeout):
         now = datetime.now(shanghai_tz)
         # 以16时为分界线, 判断打卡是上班还是下班 (适配下午17:30的下班打卡)
         is_start = now.hour < 16
+        sign_type_env = os.environ.get("SIGN_TYPE", "").strip().upper()
+        inferred_sign_type = sign_type_env if sign_type_env in ["START", "END"] else ("START" if is_start else "END")
 
         userInfo = get_token(user_info)
         phone = user_info["phone"]
@@ -39,6 +43,9 @@ def send_sign_in(user_info, timeout):
             err_msg = userInfo.get("msg", "登录未返回有效凭证") if isinstance(userInfo, dict) else "登录返回空结果"
             global_sign_results.append(
                 f"{user_info_prefix}打卡失败, 错误原因: {err_msg}"
+            )
+            global_sign_outcomes.append(
+                {"sign_type": inferred_sign_type, "status": "failed", "detail": "登录失败"}
             )
             return
 
@@ -60,12 +67,7 @@ def send_sign_in(user_info, timeout):
         token = userInfo["token"]
         sign_info = create_sign(userId + "student")
         planId = get_plan_id(user_info, token, sign_info)
-        # 检查是否由环境变量显式指定 (START=上班, END=下班)
-        sign_type_env = os.environ.get("SIGN_TYPE", "").strip().upper()
-        if sign_type_env in ["START", "END"]:
-            signType = sign_type_env
-        else:
-            signType = "START" if is_start else "END"
+        signType = inferred_sign_type
         # 检查是否已经打过卡，避免重复打卡
         force_checkin = os.environ.get("FORCE_CHECKIN", "").strip().lower() in ["1", "true", "yes"]
         if check_sign(token, signType, userId=userId, sign_info=sign_info) and not RepeatCheckIn and not force_checkin:
@@ -73,6 +75,9 @@ def send_sign_in(user_info, timeout):
             dprint(f"{user_info_prefix}")
             print(f"已打过{sign_type_mapping[signType]}卡, 任务跳过。\n")
             global_sign_results.append(msg_skipped)
+            global_sign_outcomes.append(
+                {"sign_type": signType, "status": "already_signed", "detail": "服务端确认今日已打卡"}
+            )
             return
         dprint(f"{user_info_prefix}", end="")
         print(f"准备{sign_type_mapping[signType]}打卡\n")
@@ -95,22 +100,32 @@ def send_sign_in(user_info, timeout):
             error_message = f"{user_info_prefix}打卡失败, 错误原因: {str(e)}"
             dprint(error_message)
             global_sign_results.append(error_message)
+            global_sign_outcomes.append(
+                {"sign_type": signType, "status": "failed", "detail": "打卡请求异常"}
+            )
             return
         # 构建推送消息
         pushSignType = "上班" if signType == "START" else "下班"
         status_detail = ""
+        outcome_status = "failed"
         try:
             resp_dict = full_response.json()
             code = resp_dict.get("code")
             msg_str = str(resp_dict.get("msg", ""))
             if code == 200 and msg_str != "304":
                 status_detail = "成功！"
+                outcome_status = "success"
             elif msg_str == "304" or "304" in msg_str:
                 status_detail = "需支付宝实名安全验证(已生成验证链接)"
+                outcome_status = "auth_required"
             else:
                 status_detail = f"失败({msg_str})"
         except Exception:
-            status_detail = "成功！" if signResp.status_code == 200 else f"失败({signResp.status_code})"
+            if signResp.status_code == 200:
+                status_detail = "成功！"
+                outcome_status = "success"
+            else:
+                status_detail = f"失败({signResp.status_code})"
 
         signStatus = "打卡"
         hourNow = now.hour
@@ -118,6 +133,13 @@ def send_sign_in(user_info, timeout):
             signStatus = "补签"
         global_sign_results.append(
             f"{user_info_prefix}工学云{pushSignType}{signStatus}{status_detail}\n"
+        )
+        global_sign_outcomes.append(
+            {
+                "sign_type": signType,
+                "status": outcome_status,
+                "detail": f"工学云{pushSignType}{signStatus}{status_detail}",
+            }
         )
     finally:
         timer.cancel()

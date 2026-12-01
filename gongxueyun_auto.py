@@ -250,6 +250,50 @@ def submit_reports(users):
     print(f"[CLOCK_API_RAW] Report submission result: {json.dumps(summary, ensure_ascii=False)}")
     return summary
 
+def _persist_checkin_state_and_check_skip(users) -> bool:
+    """持久化本次打卡完成状态；若是兜底任务且服务端复核今日已全打过卡，返回 True 以便静默跳过后续流程"""
+    enabled_users = [u for u in (users or []) if u.get("enable", True)]
+    enabled_count = len(enabled_users)
+    try:
+        from modules.checkin_state import SHANGHAI_TZ, record_checkin_result
+        from modules.send_sign_in import global_sign_outcomes
+        from datetime import datetime
+
+        outcomes = list(global_sign_outcomes)
+        sign_type_env = os.environ.get("SIGN_TYPE", "").strip().upper()
+        if outcomes and outcomes[0].get("sign_type") in ("START", "END"):
+            sign_type = outcomes[0]["sign_type"]
+        elif sign_type_env in ("START", "END"):
+            sign_type = sign_type_env
+        else:
+            sign_type = "START" if datetime.now(SHANGHAI_TZ).hour < 16 else "END"
+
+        all_done = (
+            enabled_count > 0
+            and len(outcomes) == enabled_count
+            and all(o.get("status") in ("success", "already_signed") for o in outcomes)
+        )
+        all_already_signed = (
+            enabled_count > 0
+            and len(outcomes) == enabled_count
+            and all(o.get("status") == "already_signed" for o in outcomes)
+        )
+        detail = "; ".join(str(o.get("detail", "")) for o in outcomes if o.get("detail")) or (
+            "打卡完成" if all_done else "打卡未全部完成"
+        )
+        record_checkin_result(
+            sign_type=sign_type,
+            ok=all_done,
+            detail=detail,
+            run_id=os.getenv("GITHUB_RUN_ID", ""),
+        )
+        is_fallback = os.environ.get("IS_FALLBACK_RUN", "").strip().lower() in ("1", "true", "yes")
+        return bool(is_fallback and all_already_signed)
+    except Exception as e:
+        print(f"[CHECKIN_STATE_WARN] 保存打卡状态失败: {e}", flush=True)
+        return False
+
+
 def run_task(mode="auto"):
     """执行一次完整的工学云自动化流程（支持 auto / clock / report）"""
     print(f"[CLOCK_API_RAW] Initializing GongXueYun Auto with mode={mode}")
@@ -263,6 +307,14 @@ def run_task(mode="auto"):
             print(f"[HOLIDAY_CHECK] {holiday_reason}", flush=True)
             if not should_checkin and not force_checkin:
                 print(f"[HOLIDAY_CHECK] 任务跳过: {holiday_reason}")
+                try:
+                    from modules.checkin_state import record_holiday_skip
+                    record_holiday_skip(
+                        reason=holiday_reason,
+                        run_id=os.getenv("GITHUB_RUN_ID", ""),
+                    )
+                except Exception as state_err:
+                    print(f"[CHECKIN_STATE_WARN] 写入休息日状态失败: {state_err}", flush=True)
                 compat_adapter.notify_all("工学云休息日提醒", f"📅 {holiday_reason}\n今日不执行自动打卡，祝您休息愉快！")
                 return {"status": "skipped", "reason": holiday_reason}
         except Exception as e:
@@ -297,10 +349,18 @@ def run_task(mode="auto"):
     elif mode == "clock":
         clock_res = send_sign_in_threading(users)
         print(f"[CLOCK_API_RAW] Clock/Sign-in result: {json.dumps(clock_res, ensure_ascii=False)}")
+        silent_skip = _persist_checkin_state_and_check_skip(users)
+        if silent_skip:
+            print("[FALLBACK] 兜底任务经服务端复核今日已打卡，静默结束不再重复通知。", flush=True)
+            return {"clock": clock_res, "report": {"status": "skipped", "message": "Fallback already signed"}}
         report_res = {"status": "skipped", "message": "Clock only mode"}
     else:
         clock_res = send_sign_in_threading(users)
         print(f"[CLOCK_API_RAW] Clock/Sign-in result: {json.dumps(clock_res, ensure_ascii=False)}")
+        silent_skip = _persist_checkin_state_and_check_skip(users)
+        if silent_skip:
+            print("[FALLBACK] 兜底任务经服务端复核今日已打卡，静默跳过周月报与重复通知。", flush=True)
+            return {"clock": clock_res, "report": {"status": "skipped", "message": "Fallback already signed"}}
         report_res = submit_reports(users)
 
     auth_notice = ""

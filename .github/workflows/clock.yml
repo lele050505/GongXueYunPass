@@ -16,11 +16,11 @@ on:
         required: false
         default: "false"
   schedule:
-    # 考勤定时调度（错峰分钟避开整点/半点排队高峰，含智能防漏打与强保底机制）：
+    # 考勤定时调度（错峰分钟避开整点/半点排队高峰，前置门禁仅在首次未成功时才运行二次兜底）：
     # 1. 每天早晨 09:17 (UTC 01:17) 正常上班打卡
-    # 2. 每天上午 11:13 (UTC 03:13) 上班二次保底补签（若09:17已打过则智能秒跳过，未打过则发起补签）
+    # 2. 每天上午 11:13 (UTC 03:13) 上班二次兜底（前置检查今日上班未成功才运行，已成功则秒级跳过）
     # 3. 每天下午 17:17 (UTC 09:17) 正常下班打卡
-    # 4. 每天晚上 19:23 (UTC 11:23) 下班二次保底补签（若17:17已打过则智能秒跳过，未打过则发起补签）
+    # 4. 每天晚上 19:23 (UTC 11:23) 下班二次兜底（前置检查今日下班未成功才运行，已成功则秒级跳过）
     - cron: "17 1,9 * * *"
     - cron: "13 3 * * *"
     - cron: "23 11 * * *"
@@ -40,28 +40,42 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Restore session and checkin state
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            session_cache.json
+            checkin_state.json
+          key: gxy-state-v3-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            gxy-state-v3-
+            gxy-session-v2-
+
+      - name: Check primary checkin status
+        id: fallback_gate
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_EVENT_SCHEDULE: ${{ github.event.schedule }}
+        run: python3 -m modules.checkin_state check
+
       - name: Set up Python 3.10
+        if: steps.fallback_gate.outputs.should_run == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: "3.10"
           cache: "pip"
 
-      - name: Cache encrypted session credentials
-        uses: actions/cache@v4
-        with:
-          path: session_cache.json
-          key: gxy-session-v2-${{ github.run_id }}
-          restore-keys: |
-            gxy-session-v2-
-
       - name: Install dependencies
+        if: steps.fallback_gate.outputs.should_run == 'true'
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
       - name: Run checkin script
+        if: steps.fallback_gate.outputs.should_run == 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IS_FALLBACK_RUN: ${{ steps.fallback_gate.outputs.is_fallback }}
           SIGN_TYPE: ${{ inputs.sign_type }}
           FORCE_CHECKIN: ${{ inputs.force_checkin }}
           PHONE: ${{ secrets.PHONE }}
@@ -90,3 +104,12 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           AI_API_KEY: ${{ secrets.AI_API_KEY }}
         run: python gongxueyun_auto.py --mode ${{ inputs.mode || 'auto' }}
+
+      - name: Save session and checkin state
+        if: always() && steps.fallback_gate.outputs.should_run == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            session_cache.json
+            checkin_state.json
+          key: gxy-state-v3-${{ github.run_id }}-${{ github.run_attempt }}
