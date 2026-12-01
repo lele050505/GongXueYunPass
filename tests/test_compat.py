@@ -458,5 +458,124 @@ class TestCompatAdapter(unittest.TestCase):
         self.assertTrue(mock_get_tok.call_args_list[1].kwargs.get("force_refresh"))
         self.assertEqual(send_sign_in.global_sign_outcomes[0]["status"], "already_signed")
 
+    def test_week_multidimensional_dedup(self):
+        open_w = {
+            "startTime": "2026-11-23 00:00:00",
+            "endTime": "2026-11-29 23:59:59",
+            "weeks": "第20周",
+        }
+        # 1. 历史 startTime 落在开放周次中间（非周一）
+        done1, _ = report_manager._is_week_already_submitted(
+            open_w, [{"startTime": "2026-11-25 18:00:00", "weeks": "第20周"}]
+        )
+        self.assertTrue(done1)
+
+        # 2. 开放周次自身标记 isSubmitted=True
+        done2, _ = report_manager._is_week_already_submitted(
+            {**open_w, "isSubmitted": True}, []
+        )
+        self.assertTrue(done2)
+
+        # 3. 本地幂等账本命中
+        done3, _ = report_manager._is_week_already_submitted(
+            open_w, [], local_week_keys={"2026-11-23"}
+        )
+        self.assertTrue(done3)
+
+    def test_month_multidimensional_extraction(self):
+        self.assertEqual(
+            report_manager._extract_report_yearmonth({"yearMonth": "2026-11"}),
+            "2026-11",
+        )
+        self.assertEqual(
+            report_manager._extract_report_yearmonth({"yearmonth": "", "startTime": "2026-12-01 00:00:00"}),
+            "2026-12",
+        )
+        self.assertEqual(
+            report_manager._extract_report_yearmonth({
+                "yearmonth": "",
+                "startTime": "",
+                "createTime": "2026-12-01 11:24:54",
+                "title": "12月份实习月报总结",
+            }),
+            "2026-12",
+        )
+
+    def test_submit_single_report_verifies_on_timeout_and_prevents_duplicate(self):
+        user = {"address": "测试地址", "latitude": "34.2", "longitude": "108.9"}
+        # 场景 A：超时后服务端复核确认已入库，立即停止且只 POST 1 次
+        with (
+            patch("modules.report_manager.requests.post", side_effect=requests.exceptions.ReadTimeout("timeout")) as mock_post,
+            patch("modules.report_manager.time.sleep"),
+        ):
+            res = report_manager.submit_single_report(
+                user, "tok", "u1", "p1", "j1", "s1",
+                "month", "12月份实习月报总结", "正文",
+                yearmonth="2026-12",
+                start_time="2026-12-01 00:00:00",
+                end_time="2026-12-31 23:59:59",
+                form_fields=[],
+                verify_exists_fn=lambda: True,
+            )
+        self.assertEqual(mock_post.call_count, 1)
+        self.assertEqual(res.get("code"), 200)
+
+        # 场景 B：超时后服务端复核也异常，保守中止，不再盲发其余变体
+        def broken_verify():
+            raise RuntimeError("verify network failed")
+
+        with (
+            patch("modules.report_manager.requests.post", side_effect=requests.exceptions.ReadTimeout("timeout")) as mock_post_b,
+            patch("modules.report_manager.time.sleep"),
+        ):
+            res_b = report_manager.submit_single_report(
+                user, "tok", "u1", "p1", "j1", "s1",
+                "month", "12月份实习月报总结", "正文",
+                yearmonth="2026-12",
+                start_time="2026-12-01 00:00:00",
+                end_time="2026-12-31 23:59:59",
+                form_fields=[],
+                verify_exists_fn=broken_verify,
+            )
+        self.assertEqual(mock_post_b.call_count, 1)
+        self.assertNotEqual(res_b.get("code"), 200)
+
+    def test_proxy_retry_patch_skips_non_idempotent_report_save(self):
+        orig_session_request = requests.Session.request
+        orig_installed = gongxueyun_auto._PROXY_RETRY_INSTALLED
+        try:
+            fake_base_request = MagicMock(side_effect=requests.exceptions.ReadTimeout("timeout"))
+            requests.Session.request = fake_base_request
+            gongxueyun_auto._PROXY_RETRY_INSTALLED = False
+
+            with patch("gongxueyun_auto.time.sleep"):
+                gongxueyun_auto._install_proxy_retry_patch(max_retries=4, backoff_base=0.1)
+                sess = requests.Session()
+                with self.assertRaises(requests.exceptions.ReadTimeout):
+                    sess.post("https://api.moguding.net:9000/practice/paper/v6/save")
+            self.assertEqual(fake_base_request.call_count, 1)
+        finally:
+            requests.Session.request = orig_session_request
+            gongxueyun_auto._PROXY_RETRY_INSTALLED = orig_installed
+
+    def test_report_ledger_isolation_privacy_and_retention(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = os.path.join(tmpdir, "checkin_state.json")
+            old_dt = datetime(2026, 7, 1, 10, 0, tzinfo=checkin_state.SHANGHAI_TZ)
+            now_dt = datetime(2026, 12, 1, 13, 45, tzinfo=checkin_state.SHANGHAI_TZ)
+
+            checkin_state.record_report_submitted("13800138000", "month", "2026-07", title="7月", now=old_dt, state_file=state_path)
+            checkin_state.record_report_submitted("13800138000", "month", "2026-12", title="12月", now=now_dt, state_file=state_path)
+            checkin_state.record_report_submitted("13800138000", "week", "2026-11-23", title="第20周", now=now_dt, state_file=state_path)
+
+            with open(state_path, "r", encoding="utf-8") as f:
+                raw = f.read()
+            self.assertNotIn("13800138000", raw)
+
+            self.assertFalse(checkin_state.is_report_submitted("13800138000", "month", "2026-07", state_file=state_path))
+            self.assertTrue(checkin_state.is_report_submitted("13800138000", "month", "2026-12", state_file=state_path))
+            self.assertTrue(checkin_state.is_report_submitted("13800138000", "week", "2026-11-23", state_file=state_path))
+            self.assertFalse(checkin_state.is_report_submitted("13900139000", "month", "2026-12", state_file=state_path))
+
 if __name__ == "__main__":
     unittest.main()

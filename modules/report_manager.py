@@ -9,7 +9,12 @@ from datetime import datetime, timezone, timedelta
 from modules.crypto_aes import create_sign, aes_encrypt
 from modules.get_plan_id import get_plan_id
 from modules.ai_report_generator import generate_report_content
-from modules.checkin_state import TokenExpiredError, is_token_expired_response
+from modules.checkin_state import (
+    TokenExpiredError,
+    is_token_expired_response,
+    get_submitted_report_keys,
+    record_report_submitted,
+)
 
 _is_token_expired = is_token_expired_response
 
@@ -257,6 +262,7 @@ def get_submitted_history(token, user_id, plan_id, report_type="week"):
     headers = _build_headers(token, user_id, sign)
 
     all_rows = []
+    seen_ids = set()
     curr_page = 1
     page_size = 50
     try:
@@ -277,7 +283,23 @@ def get_submitted_history(token, user_id, plan_id, report_type="week"):
                 rows = res_json.get("data") or []
                 if not isinstance(rows, list) or not rows:
                     break
-                all_rows.extend(rows)
+                page_ids = [
+                    str(row.get("reportId") or row.get("id"))
+                    for row in rows
+                    if isinstance(row, dict) and (row.get("reportId") or row.get("id"))
+                ]
+                if page_ids and all(rid in seen_ids for rid in page_ids):
+                    break
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    rid = row.get("reportId") or row.get("id")
+                    if rid:
+                        rid_str = str(rid)
+                        if rid_str in seen_ids:
+                            continue
+                        seen_ids.add(rid_str)
+                    all_rows.append(row)
                 if len(rows) < page_size:
                     break
                 curr_page += 1
@@ -344,7 +366,7 @@ def submit_single_report(
     user, token, user_id, plan_id, job_id, student_id,
     report_type, title, content,
     user_week_num=None, yearmonth=None, start_time=None, end_time=None,
-    form_fields=None
+    form_fields=None, verify_exists_fn=None
 ):
     """
     向工学云提交单篇报告 (周报 / 月报)
@@ -511,9 +533,144 @@ def submit_single_report(
                 except TokenExpiredError:
                     raise
                 except Exception as e:
-                    last_res = {"code": 500, "msg": str(e)}
+                    print(f"[REPORT_TRY_WARN] [{title}] -> {endpoint_name} [{p_name}] ({s_name}) 网络/解析异常: {e}", flush=True)
+                    if verify_exists_fn is not None:
+                        time.sleep(1.5)
+                        try:
+                            exists = verify_exists_fn()
+                        except TokenExpiredError:
+                            raise
+                        except Exception as verify_err:
+                            print(
+                                f"[REPORT_SUBMIT_ABORT] [{title}] 网络异常且无法复核服务端入库状态 ({verify_err})，保守中止本轮重试以防重复提交",
+                                flush=True,
+                            )
+                            return {"code": 500, "msg": "网络异常且复核失败，保守中止防重复"}
+                        if exists:
+                            print(
+                                f"[REPORT_SUBMIT_VERIFIED] [{title}] 网络异常后复核确认服务端已成功入库，立即中止重试防止重复提交！",
+                                flush=True,
+                            )
+                            return {"code": 200, "msg": "success (verified)"}
+                        last_res = {"code": 500, "msg": str(e)}
+                    else:
+                        print(
+                            f"[REPORT_SUBMIT_ABORT] [{title}] 网络异常且无服务端复核器，保守中止重试以防重复提交",
+                            flush=True,
+                        )
+                        return {"code": 500, "msg": f"请求异常保守中止防重复: {e}"}
 
     return last_res or {"code": 500, "msg": "提交失败"}
+
+
+def _parse_date(date_str):
+    """安全解析前 10 位 YYYY-MM-DD 日期字符串"""
+    if not date_str:
+        return None
+    s = str(date_str).strip()[:10]
+    try:
+        return datetime.strptime(s, "%Y-%m-%d").date()
+    except Exception:
+        return None
+
+
+def _normalize_week_label(label) -> str:
+    """规范化周次文本（去除所有空白字符）"""
+    if not label:
+        return ""
+    return re.sub(r"\s+", "", str(label))
+
+
+def _is_open_week_marked_submitted(open_week: dict) -> bool:
+    """检查开放周次对象自身是否已标记为已提交"""
+    for key in ("isSubmitted", "submitState", "submitted"):
+        val = open_week.get(key)
+        if val is True:
+            return True
+        if isinstance(val, int) and val == 1:
+            return True
+        if isinstance(val, str) and val.strip().lower() in ("1", "true", "yes", "已提交"):
+            return True
+    return False
+
+
+def _is_week_already_submitted(open_week: dict, hist_weeks: list, local_week_keys=None) -> tuple[bool, str]:
+    """
+    多维度判断某个开放周次是否已经提交过，返回 (是否已提交, 命中依据说明)：
+    1. 开放周次自身标记已提交（isSubmitted / submitState / submitted）；
+    2. 起始日期命中本地幂等账本；
+    3. 历史周报 startTime 前 10 位精确匹配；
+    4. 历史周报 startTime / endTime 落在当前开放周次闭区间 [w_start, w_end] 内；
+    5. 标准化周次名称（如 第20周）与 ISO 自然周一致（或历史周报无日期时按名称匹配）。
+    """
+    if _is_open_week_marked_submitted(open_week):
+        return True, "开放周次已标记提交"
+
+    w_start_str = str(open_week.get("startTime") or "")[:10]
+    w_end_str = str(open_week.get("endTime") or "")[:10]
+    w_start_date = _parse_date(w_start_str)
+    w_end_date = _parse_date(w_end_str)
+    open_iso = w_start_date.isocalendar()[:2] if w_start_date else None
+    open_label = _normalize_week_label(open_week.get("weeks"))
+
+    if w_start_str and local_week_keys and w_start_str in local_week_keys:
+        return True, f"本地账本命中({w_start_str})"
+
+    for h in hist_weeks or []:
+        if not isinstance(h, dict):
+            continue
+        h_start_str = str(h.get("startTime") or "")[:10]
+        h_end_str = str(h.get("endTime") or "")[:10]
+
+        if w_start_str and h_start_str == w_start_str:
+            return True, f"历史startTime精确匹配({h_start_str})"
+
+        h_start_date = _parse_date(h_start_str)
+        h_end_date = _parse_date(h_end_str)
+        if w_start_date and w_end_date:
+            if h_start_date and w_start_date <= h_start_date <= w_end_date:
+                return True, f"历史startTime({h_start_str})落入周区间[{w_start_str},{w_end_str}]"
+            if h_end_date and w_start_date <= h_end_date <= w_end_date:
+                return True, f"历史endTime({h_end_str})落入周区间[{w_start_str},{w_end_str}]"
+
+        h_label = _normalize_week_label(h.get("weeks"))
+        if open_label and h_label and open_label == h_label:
+            if not h_start_date or not open_iso or h_start_date.isocalendar()[:2] == open_iso:
+                return True, f"周次标签一致({open_label})"
+
+    return False, ""
+
+
+def _extract_report_yearmonth(item: dict) -> str:
+    """
+    多维度提取月报所属年月（统一返回 YYYY-MM，提取不到返回空串）：
+    1. 优先读取 yearmonth / yearMonth；
+    2. 其次读取 startTime 前 7 位；
+    3. 再次结合 createTime 年份与标题中的月份数字（或直接取 createTime[:7]）。
+    """
+    if not isinstance(item, dict):
+        return ""
+    for key in ("yearmonth", "yearMonth"):
+        raw = str(item.get(key) or "").strip()
+        m = re.search(r"(\d{4})[-/年](\d{1,2})", raw)
+        if m:
+            y_val, m_val = int(m.group(1)), int(m.group(2))
+            if 1 <= m_val <= 12:
+                return f"{y_val:04d}-{m_val:02d}"
+
+    st = str(item.get("startTime") or "").strip()
+    if re.match(r"^\d{4}-\d{2}", st):
+        return st[:7]
+
+    ct = str(item.get("createTime") or "").strip()
+    ct_year = ct[:4] if re.match(r"^\d{4}", ct) else ""
+    title = str(item.get("title") or "").strip()
+    m_title = re.search(r"(?:^|\D)(1[0-2]|0?[1-9])\s*月", title)
+    if ct_year and m_title:
+        return f"{ct_year}-{int(m_title.group(1)):02d}"
+    if re.match(r"^\d{4}-\d{2}", ct):
+        return ct[:7]
+    return ""
 
 
 def _extract_week_number(weeks_str):
@@ -557,26 +714,41 @@ def auto_manage_reports(user, token, user_id):
         job_id, student_id, job_info = get_job_info(user, token, plan_id, sign_info)
         print(f"[REPORT_MANAGER] 获取到实习岗位 jobId: {job_id}, studentId: {student_id}", flush=True)
 
+        phone = str(user.get("phone") or "").strip()
+
         # 0. 拉取云端全部历史周报与月报，用于精准去重与序号延续
         print(f"[REPORT_MANAGER] 正在拉取用户云端历史周报与月报记录...", flush=True)
         hist_weeks = get_submitted_history(token, user_id, plan_id, "week")
         hist_months = get_submitted_history(token, user_id, plan_id, "month")
 
-        submitted_week_starts = set()
+        local_week_keys = get_submitted_report_keys(phone, "week")
+        local_month_keys = get_submitted_report_keys(phone, "month")
+
+        submitted_week_starts = set(local_week_keys)
         max_week_num = 0
         for item in hist_weeks:
             st = (item.get("startTime") or "")[:10]
             if st:
                 submitted_week_starts.add(st)
+                if st not in local_week_keys:
+                    try:
+                        record_report_submitted(phone, "week", st, title=item.get("title") or "")
+                    except Exception:
+                        pass
             wn = _extract_week_number(item.get("weeks"))
             if wn > max_week_num:
                 max_week_num = wn
 
-        submitted_months = set()
+        submitted_months = set(local_month_keys)
         for item in hist_months:
-            ym = (item.get("yearmonth") or "").strip()
+            ym = _extract_report_yearmonth(item)
             if ym:
                 submitted_months.add(ym)
+                if ym not in local_month_keys:
+                    try:
+                        record_report_submitted(phone, "month", ym, title=item.get("title") or "")
+                    except Exception:
+                        pass
 
         default_week_start = (
             max(submitted_week_starts)
@@ -585,7 +757,7 @@ def auto_manage_reports(user, token, user_id):
         )
         report_start_date = (os.getenv("REPORT_START_DATE") or "").strip() or default_week_start
 
-        print(f"[REPORT_MANAGER] 历史去重基线: 已交周报 {len(submitted_week_starts)} 篇 (最大序号: 第{max_week_num}周), 已交月报 {sorted(submitted_months)}", flush=True)
+        print(f"[REPORT_MANAGER] 历史去重基线: 已交周报 {len(hist_weeks)} 篇 (最大序号: 第{max_week_num}周), 已交月报 {sorted(submitted_months)}", flush=True)
 
         # 1. 自动检查近期未批阅周报（startTime >= report_start_date 且 state == 0）是否缺失问卷并原位补填
         for item in hist_weeks:
@@ -600,15 +772,19 @@ def auto_manage_reports(user, token, user_id):
                 elif status == "failed":
                     results.append(f"周报【{w_label}】问卷待手动补选: {msg}")
 
-        # 2. 查询系统全部开放的周次，仅提交尚未入库的新周次
+        # 2. 查询系统全部开放的周次，多维度去重后仅提交尚未入库的新周次
         open_weeks_data = get_available_weeks(user, token, plan_id, sign_info)
         print(f"[REPORT_MANAGER] 系统开放周次总数: {len(open_weeks_data)} 周", flush=True)
 
         unsubmitted_weeks = []
         for w in open_weeks_data:
-            w_start = w.get("startTime", "")
-            w_start_date = w_start[:10]
-            if w_start_date and w_start_date >= report_start_date and w_start_date not in submitted_week_starts:
+            w_start_date = str(w.get("startTime") or "")[:10]
+            if not w_start_date or w_start_date < report_start_date:
+                continue
+            already_done, dup_reason = _is_week_already_submitted(w, hist_weeks, local_week_keys)
+            if already_done:
+                print(f"[REPORT_DEDUP] 跳过已提交周次 ({w_start_date}): {dup_reason}", flush=True)
+            else:
                 unsubmitted_weeks.append(w)
 
         unsubmitted_weeks.sort(key=lambda x: x.get("startTime", ""))
@@ -621,6 +797,7 @@ def auto_manage_reports(user, token, user_id):
                 w_str = w.get("weeks") or ""
                 w_start = w.get("startTime", "")
                 w_end = w.get("endTime", "")
+                w_start_key = str(w_start)[:10]
                 title = f"第{user_week_index}周实习周报"
 
                 _, content = generate_report_content(
@@ -630,6 +807,11 @@ def auto_manage_reports(user, token, user_id):
                     user=user
                 )
 
+                def _verify_week_exists(target_week=w):
+                    latest_hist = get_submitted_history(token, user_id, plan_id, "week")
+                    done, _ = _is_week_already_submitted(target_week, latest_hist)
+                    return done
+
                 print(f"\n[REPORT_MANAGER] >>> 开始提交新周报 [{title}]（系统周次: {w_str}, 日期: {w_start[:10]}~{w_end[:10]}）...", flush=True)
                 sub_res = submit_single_report(
                     user, token, user_id, plan_id, job_id, student_id, "week",
@@ -637,11 +819,17 @@ def auto_manage_reports(user, token, user_id):
                     user_week_num=user_week_index,
                     start_time=w_start, end_time=w_end,
                     form_fields=week_form_fields,
+                    verify_exists_fn=_verify_week_exists,
                 )
                 msg_res = sub_res.get("msg", "已处理")
                 sub_code = sub_res.get("code")
                 if sub_code == 200 or any(k in str(msg_res) for k in ("已经", "已存在", "重复")):
                     has_success = True
+                    try:
+                        record_report_submitted(phone, "week", w_start_key, title=title)
+                        local_week_keys.add(w_start_key)
+                    except Exception:
+                        pass
                 else:
                     has_failure = True
                 results.append(f"周报【{title}】({w_start[:10]}~{w_end[:10]}): {msg_res}")
@@ -671,17 +859,28 @@ def auto_manage_reports(user, token, user_id):
                     extra_context=f"月份: {ym}",
                     user=user
                 )
+
+                def _verify_month_exists(target_ym=ym):
+                    latest_hist = get_submitted_history(token, user_id, plan_id, "month")
+                    return any(_extract_report_yearmonth(it) == target_ym for it in latest_hist)
+
                 print(f"\n[REPORT_MANAGER] >>> 开始提交新月报 [{m_title}]（月份: {ym}）...", flush=True)
                 m_res = submit_single_report(
                     user, token, user_id, plan_id, job_id, student_id, "month",
                     title=m_title, content=content,
                     yearmonth=ym, start_time=m_start, end_time=m_end,
                     form_fields=month_form_fields,
+                    verify_exists_fn=_verify_month_exists,
                 )
                 m_msg = m_res.get("msg", "已处理")
                 m_code = m_res.get("code")
                 if m_code == 200 or any(k in str(m_msg) for k in ("已经", "已存在", "重复")):
                     has_success = True
+                    try:
+                        record_report_submitted(phone, "month", ym, title=m_title)
+                        submitted_months.add(ym)
+                    except Exception:
+                        pass
                 else:
                     has_failure = True
                 results.append(f"月报【{m_title}】: {m_msg}")

@@ -61,13 +61,24 @@ def _install_proxy_retry_patch(max_retries: int = 4, backoff_base: float = 2.0):
         requests.exceptions.ConnectionError,
         requests.exceptions.Timeout,
     )
+    non_idempotent_urls = (
+        "/practice/paper/v6/save",
+        "/practice/paper/v5/save",
+        "/practice/paper/v2/save",
+    )
 
     def patched_request(self, method, url, *args, **kwargs):
         kwargs.setdefault("timeout", 25)
+        is_non_idempotent_post = (
+            str(method).upper() == "POST"
+            and any(ep in str(url) for ep in non_idempotent_urls)
+        )
         for attempt in range(1, max_retries + 1):
             try:
                 return orig_request(self, method, url, *args, **kwargs)
             except retryable_errors as e:
+                if is_non_idempotent_post:
+                    raise
                 if attempt >= max_retries:
                     raise
                 print(

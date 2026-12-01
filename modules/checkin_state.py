@@ -1,5 +1,6 @@
 import argparse
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import os
 
@@ -17,6 +18,7 @@ SIGN_TYPE_CN = {
     "END": "下班",
 }
 RETENTION_DAYS = 7
+REPORT_RETENTION_DAYS = 90
 
 
 class TokenExpiredError(Exception):
@@ -50,9 +52,9 @@ def _resolve_state_file(state_file=None) -> str:
 
 
 def load_checkin_state(state_file=None) -> dict:
-    """安全加载打卡状态记录（无任何个人隐私信息）"""
+    """安全加载打卡与报告状态记录（无任何个人隐私信息）"""
     path = _resolve_state_file(state_file)
-    default_state = {"version": 1, "days": {}}
+    default_state = {"version": 1, "days": {}, "reports": {}}
     if not os.path.exists(path):
         return default_state
     try:
@@ -63,16 +65,20 @@ def load_checkin_state(state_file=None) -> dict:
         days = data.get("days")
         if not isinstance(days, dict):
             days = {}
-        return {"version": 1, "days": days}
+        reports = data.get("reports")
+        if not isinstance(reports, dict):
+            reports = {}
+        return {"version": 1, "days": days, "reports": reports}
     except Exception:
         return default_state
 
 
 def save_checkin_state(state: dict, state_file=None, now=None) -> dict:
-    """保存打卡状态记录并自动清理超过保留天数的历史条目"""
+    """保存打卡与报告状态记录并自动清理超过保留天数的历史条目"""
     path = _resolve_state_file(state_file)
     current = _now_shanghai(now)
     cutoff_date = (current - timedelta(days=RETENTION_DAYS)).strftime("%Y-%m-%d")
+    report_cutoff = (current - timedelta(days=REPORT_RETENTION_DAYS)).strftime("%Y-%m-%d")
 
     days = state.get("days") if isinstance(state, dict) else {}
     if not isinstance(days, dict):
@@ -83,13 +89,103 @@ def save_checkin_state(state: dict, state_file=None, now=None) -> dict:
         if isinstance(date_key, str) and date_key >= cutoff_date and isinstance(entry, dict):
             cleaned_days[date_key] = entry
 
-    normalized = {"version": 1, "days": cleaned_days}
+    reports = state.get("reports") if isinstance(state, dict) else {}
+    if not isinstance(reports, dict):
+        reports = {}
+
+    cleaned_reports = {}
+    for user_hash, bucket in reports.items():
+        if not isinstance(user_hash, str) or not isinstance(bucket, dict):
+            continue
+        user_cleaned = {}
+        for rtype in ("weeks", "months"):
+            sub = bucket.get(rtype)
+            if not isinstance(sub, dict):
+                continue
+            kept_sub = {}
+            for pkey, rec in sub.items():
+                if not isinstance(pkey, str) or not isinstance(rec, dict):
+                    continue
+                rec_date = str(rec.get("at", ""))[:10]
+                if not rec_date or rec_date >= report_cutoff:
+                    kept_sub[pkey] = rec
+            if kept_sub:
+                user_cleaned[rtype] = kept_sub
+        if user_cleaned:
+            cleaned_reports[user_hash] = user_cleaned
+
+    normalized = {"version": 1, "days": cleaned_days, "reports": cleaned_reports}
     parent_dir = os.path.dirname(os.path.abspath(path))
     if parent_dir:
         os.makedirs(parent_dir, exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(normalized, f, ensure_ascii=False, indent=2)
     return normalized
+
+
+def _hash_report_user(phone: str) -> str:
+    """生成脱敏的用户周月报幂等账本哈希键（不含明文手机号）"""
+    p_str = str(phone or "").strip()
+    return hashlib.sha256(f"gxy_rpt:{p_str}".encode("utf-8")).hexdigest()[:12]
+
+
+def _normalize_report_bucket(report_type: str) -> str:
+    return "months" if str(report_type or "").strip().lower() == "month" else "weeks"
+
+
+def record_report_submitted(
+    phone: str,
+    report_type: str,
+    period_key: str,
+    title: str = "",
+    now=None,
+    state_file=None,
+) -> dict:
+    """记录指定账号已提交的周报/月报周期键，用于本地幂等防重"""
+    pkey = str(period_key or "").strip()
+    current = _now_shanghai(now)
+    state = load_checkin_state(state_file=state_file)
+    if not pkey:
+        return state
+
+    user_hash = _hash_report_user(phone)
+    bucket_name = _normalize_report_bucket(report_type)
+    user_bucket = state["reports"].setdefault(user_hash, {})
+    period_map = user_bucket.setdefault(bucket_name, {})
+    period_map[pkey] = {
+        "at": current.strftime("%Y-%m-%d %H:%M:%S"),
+        "title": str(title or "")[:100],
+    }
+    return save_checkin_state(state, state_file=state_file, now=current)
+
+
+def is_report_submitted(
+    phone: str,
+    report_type: str,
+    period_key: str,
+    state_file=None,
+) -> bool:
+    """检查本地幂等账本中是否已存在指定周报/月报周期记录"""
+    pkey = str(period_key or "").strip()
+    if not pkey:
+        return False
+    return pkey in get_submitted_report_keys(phone, report_type, state_file=state_file)
+
+
+def get_submitted_report_keys(
+    phone: str,
+    report_type: str,
+    state_file=None,
+) -> set:
+    """读取本地幂等账本中指定账号已记录的周报/月报周期键集合"""
+    state = load_checkin_state(state_file=state_file)
+    user_hash = _hash_report_user(phone)
+    bucket_name = _normalize_report_bucket(report_type)
+    user_bucket = state.get("reports", {}).get(user_hash, {})
+    period_map = user_bucket.get(bucket_name, {}) if isinstance(user_bucket, dict) else {}
+    if not isinstance(period_map, dict):
+        return set()
+    return set(period_map.keys())
 
 
 def record_checkin_result(
