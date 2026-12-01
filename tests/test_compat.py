@@ -429,10 +429,10 @@ class TestCompatAdapter(unittest.TestCase):
             "phone": "13800138000",
             "password": "pwd",
             "remark": "Test",
-            "province": "陕西省",
+            "province": "浙江省",
             "address": "测试地址",
-            "latitude": "34.265",
-            "longitude": "108.954",
+            "latitude": "30.274",
+            "longitude": "120.155",
         }
         resp_401 = MagicMock()
         resp_401.json.return_value = {"code": 401, "msg": "token失效"}
@@ -502,7 +502,7 @@ class TestCompatAdapter(unittest.TestCase):
         )
 
     def test_submit_single_report_verifies_on_timeout_and_prevents_duplicate(self):
-        user = {"address": "测试地址", "latitude": "34.2", "longitude": "108.9"}
+        user = {"address": "测试地址", "latitude": "30.2", "longitude": "120.1"}
         # 场景 A：超时后服务端复核确认已入库，立即停止且只 POST 1 次
         with (
             patch("modules.report_manager.requests.post", side_effect=requests.exceptions.ReadTimeout("timeout")) as mock_post,
