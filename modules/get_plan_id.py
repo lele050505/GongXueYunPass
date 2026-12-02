@@ -20,4 +20,15 @@ def get_plan_id(user, token: str, sign: str):
     plans = res_json.get("data")
     if not plans:
         raise ValueError(f"获取实习计划失败: {res_json.get('msg', res.text)}")
+    plan_brief = [
+        {
+            "planId": p.get("planId"),
+            "state": p.get("state"),
+            "startTime": p.get("startTime"),
+            "endTime": p.get("endTime"),
+        }
+        for p in plans[:5]
+        if isinstance(p, dict)
+    ]
+    print(f"[PLAN_INFO] 账号共 {len(plans)} 个实习计划: {plan_brief}", flush=True)
     return plans[0]["planId"]

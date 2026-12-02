@@ -48,7 +48,27 @@ def check_sign(check_sign_token, sign_type, userId=None, sign_info=None):
     if not isinstance(response_data, dict) or 'data' not in response_data or not response_data['data']:
         print(f"[CHECK_SIGN] 今日({today_prefix})暂无 {sign_type} 打卡记录", flush=True)
         return False
-    for record in response_data["data"]:
+    records = response_data["data"] if isinstance(response_data["data"], list) else []
+    safe_keys = (
+        "type",
+        "createTime",
+        "state",
+        "attendanceId",
+        "planId",
+        "attendanceType",
+        "isDelete",
+        "isDeleted",
+        "status",
+    )
+    summary = [
+        {k: rec.get(k) for k in safe_keys if k in rec}
+        for rec in records[:10]
+        if isinstance(rec, dict)
+    ]
+    print(f"[CHECK_SIGN] 服务端返回今日({today_prefix})记录数={len(records)} 摘要={summary}", flush=True)
+    for record in records:
+        if not isinstance(record, dict):
+            continue
         rec_time = str(record.get("createTime", ""))
         if record.get("type") == sign_type and (not rec_time or rec_time.startswith(today_prefix)):
             # 当天已打过该类型卡
