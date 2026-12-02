@@ -17,6 +17,7 @@ from modules import (
     send_sign_in,
     report_manager,
     check_sign_in,
+    get_plan_id,
 )
 
 class TestCompatAdapter(unittest.TestCase):
@@ -576,6 +577,73 @@ class TestCompatAdapter(unittest.TestCase):
             self.assertTrue(checkin_state.is_report_submitted("13800138000", "month", "2026-12", state_file=state_path))
             self.assertTrue(checkin_state.is_report_submitted("13800138000", "week", "2026-11-23", state_file=state_path))
             self.assertFalse(checkin_state.is_report_submitted("13900139000", "month", "2026-12", state_file=state_path))
+
+    def test_save_user_info_json_parsing_immune_to_uuid_304_and_spaces(self):
+        # 正常成功 JSON：带冒号空格，且 attendanceId 巧合包含 "304"
+        spaced_ok_json = '{\n  "code": 200,\n  "msg": "success",\n  "data": {"attendanceId": "abc304def999", "createTime": "2026-12-03 09:00:00"}\n}'
+        self.assertFalse(save_user_info.is_304_risk_response(spaced_ok_json))
+        self.assertTrue(save_user_info.is_clock_save_success(spaced_ok_json))
+
+        # 真实 304 响应仍应被精准识别
+        real_304 = '{"code": 200, "msg": "304", "data": "需要安全验证"}'
+        self.assertTrue(save_user_info.is_304_risk_response(real_304))
+        self.assertFalse(save_user_info.is_clock_save_success(real_304))
+
+    def test_select_active_plan_prefers_current_and_explicit_plan(self):
+        plans = [
+            {"planId": "old_plan", "state": "END", "startTime": "2026-01-01 00:00:00", "endTime": "2026-06-30 00:00:00"},
+            {"planId": "new_plan", "state": None, "startTime": "2026-09-01 00:00:00", "endTime": "2027-05-30 00:00:00"},
+        ]
+        now = datetime(2026, 12, 3, 9, 0, tzinfo=get_plan_id.SHANGHAI_TZ)
+        chosen, _ = get_plan_id.select_active_plan(plans, now=now)
+        self.assertEqual(chosen["planId"], "new_plan")
+
+        explicit, _ = get_plan_id.select_active_plan(plans, now=now, preferred_plan_id="old_plan")
+        self.assertEqual(explicit["planId"], "old_plan")
+
+    def test_check_sign_raises_on_network_failure_instead_of_fail_open(self):
+        with (
+            patch("modules.check_sign_in.requests.post", side_effect=requests.exceptions.Timeout("timeout")),
+            patch("modules.check_sign_in.time.sleep"),
+        ):
+            with self.assertRaises(check_sign_in.CheckSignQueryError):
+                check_sign_in.check_sign("tok", "START", userId="u1")
+
+        resp_500 = MagicMock()
+        resp_500.json.return_value = {"code": 500, "msg": "server error"}
+        with patch("modules.check_sign_in.requests.post", return_value=resp_500):
+            with self.assertRaises(check_sign_in.CheckSignQueryError):
+                check_sign_in.check_sign("tok", "START", userId="u1")
+
+    def test_send_sign_in_skips_conservatively_when_check_sign_fails_and_local_ok(self):
+        user = {
+            "phone": "13800138000",
+            "password": "pwd",
+            "remark": "Test",
+            "province": "浙江省",
+            "address": "测试地址",
+            "latitude": "30.274",
+            "longitude": "120.155",
+        }
+        send_sign_in.global_sign_results.clear()
+        send_sign_in.global_sign_outcomes.clear()
+        os.environ["SIGN_TYPE"] = "START"
+        os.environ["FORCE_CHECKIN"] = "false"
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sf = os.path.join(tmpdir, "checkin_state.json")
+            os.environ["CHECKIN_STATE_FILE"] = sf
+            checkin_state.record_checkin_result("START", True, "上午已成功", state_file=sf)
+            with (
+                patch("modules.send_sign_in.get_token", return_value={"token": "tok", "userId": "u1"}),
+                patch("modules.send_sign_in.get_plan_id", return_value="plan1"),
+                patch("modules.send_sign_in.check_sign", side_effect=check_sign_in.CheckSignQueryError("net err")),
+                patch("modules.send_sign_in.save_user_info") as mock_save,
+            ):
+                send_sign_in.send_sign_in(user, 10)
+
+        mock_save.assert_not_called()
+        self.assertEqual(send_sign_in.global_sign_outcomes[0]["status"], "already_signed")
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,8 +2,8 @@ import os, random, threading
 from modules.get_plan_id import get_plan_id
 from modules.get_login_token import get_token
 from modules.crypto_aes import create_sign
-from modules.check_sign_in import check_sign
-from modules.checkin_state import TokenExpiredError
+from modules.check_sign_in import check_sign, CheckSignQueryError
+from modules.checkin_state import TokenExpiredError, load_checkin_state, SHANGHAI_TZ
 from modules.save_user_info import save_user_info
 from datetime import datetime, timezone, timedelta
 from modules.load_config import dprint
@@ -71,11 +71,43 @@ def send_sign_in(user_info, timeout):
 
         def _query_plan_and_signed():
             pid = get_plan_id(user_info, token, sign_info)
-            signed = check_sign(token, signType, userId=userId, sign_info=sign_info)
+            try:
+                signed = check_sign(token, signType, userId=userId, sign_info=sign_info, plan_id=pid)
+            except CheckSignQueryError as q_err:
+                today_key = datetime.now(SHANGHAI_TZ).strftime("%Y-%m-%d")
+                state_data = load_checkin_state()
+                day_entry = state_data.get("days", {}).get(today_key, {})
+                local_ok = isinstance(day_entry.get(signType), dict) and day_entry[signType].get("ok") is True
+                is_fallback = os.environ.get("IS_FALLBACK_RUN", "").strip().lower() in ("1", "true", "yes")
+                if local_ok:
+                    print(
+                        f"{user_info_prefix} [CHECK_SIGN_GUARD] 查询接口异常({q_err})，但本地状态显示今日 {signType} 已成功，保守跳过防重复！",
+                        flush=True,
+                    )
+                    signed = True
+                elif is_fallback:
+                    print(
+                        f"{user_info_prefix} [CHECK_SIGN_GUARD] 兜底任务查询接口异常({q_err})，保守跳过避免盲打触发风控！",
+                        flush=True,
+                    )
+                    raise
+                else:
+                    print(
+                        f"{user_info_prefix} [CHECK_SIGN_WARN] 查询接口异常({q_err})且本地无成功记录，谨慎继续执行首次打卡",
+                        flush=True,
+                    )
+                    signed = False
             return pid, signed
 
         try:
             planId, already_signed = _query_plan_and_signed()
+        except CheckSignQueryError as q_err:
+            err_msg = f"{user_info_prefix}兜底打卡前置查询异常，保守跳过: {q_err}"
+            global_sign_results.append(err_msg)
+            global_sign_outcomes.append(
+                {"sign_type": signType, "status": "failed", "detail": "兜底前置查询异常保守跳过"}
+            )
+            return
         except Exception as auth_err:
             err_str = str(auth_err)
             if isinstance(auth_err, TokenExpiredError) or "token失效" in err_str or "401" in err_str:

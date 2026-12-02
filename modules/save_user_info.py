@@ -6,6 +6,56 @@ from modules.crypto_aes import aes_encrypt, create_sign
 # 全局收集 304 安全验证详情
 latest_auth_info = {}
 
+
+def _parse_json_dict(text: str):
+    """安全解析 JSON 对象；非字典或解析失败返回 None"""
+    if not text or not isinstance(text, str):
+        return None
+    try:
+        obj = json.loads(text)
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+
+def is_304_risk_response(resp_text: str) -> bool:
+    """结构化判断打卡接口是否触发 304 安全/人脸核验，免疫 UUID 含 304 的误报"""
+    parsed = _parse_json_dict(resp_text)
+    if parsed is not None:
+        code = parsed.get("code")
+        msg = str(parsed.get("msg") or "").strip()
+        return (
+            code == 304
+            or msg == "304"
+            or "验证已过期" in msg
+            or "人脸核验失败" in msg
+            or "安全验证" in msg
+        )
+    text_str = str(resp_text or "")
+    return "验证已过期" in text_str or "人脸核验失败" in text_str
+
+
+def is_clock_save_success(resp_text: str) -> bool:
+    """结构化判断打卡接口是否成功入库，免疫 JSON 空格格式差异与 UUID 含 304"""
+    parsed = _parse_json_dict(resp_text)
+    if parsed is None or is_304_risk_response(resp_text):
+        return False
+    if parsed.get("code") != 200:
+        return False
+    msg = str(parsed.get("msg") or "").strip().lower()
+    data = parsed.get("data")
+    has_record = isinstance(data, dict) and bool(data.get("attendanceId") or data.get("createTime"))
+    return msg == "success" or has_record
+
+
+def is_ticket_expired_response(resp_text: str) -> bool:
+    """判断核验轮询响应是否提示验证单号已过期"""
+    parsed = _parse_json_dict(resp_text)
+    if parsed is not None:
+        msg = str(parsed.get("msg") or "")
+        return "验证已过期" in msg
+    return "验证已过期" in str(resp_text or "")
+
 def get_saved_out_reg(user=None):
     if user and user.get("outRegisterNo"):
         return str(user["outRegisterNo"]).strip()
@@ -222,7 +272,7 @@ def save_user_info(
     res_text = res.text
     print(f"[CLOCK_API_FIRST] status={res.status_code} body={res.text}", flush=True)
 
-    if "304" in res.text or "验证已过期" in res.text or "人脸核验失败" in res.text:
+    if is_304_risk_response(res.text):
         h2 = headers.copy()
         h2["client_id"] = "428a8310cd442757ae699df5d89vmgh"
         alipay_url = url.replace("/attendence/clock/v6/save", "/usercenter/alipay/v1/createAxdjk")
@@ -305,12 +355,13 @@ def save_user_info(
                         session = requests.Session()
 
                     if res_poll is not None:
-                        if attempt % 5 == 0 or '"code":200' in res_poll.text:
+                        poll_ok = is_clock_save_success(res_poll.text)
+                        if attempt % 5 == 0 or poll_ok:
                             elapsed_total = int(time.time() - overall_start)
                             print(f"[ALIPAY_AUTO_POLL #{attempt} / {elapsed_total}s] status={res_poll.status_code} body={res_poll.text}", flush=True)
 
                         # 成功入库
-                        if '"code":200' in res_poll.text and '"success"' in res_poll.text and "304" not in res_poll.text:
+                        if poll_ok:
                             res = res_poll
                             res_text = res_poll.text
                             latest_auth_info = {}
@@ -325,7 +376,7 @@ def save_user_info(
                     # 检测单号是否已在工学云服务端过期（或当前单号已持续超过 280 秒）
                     ticket_age = time.time() - current_ticket_start
                     poll_body = res_poll.text if res_poll is not None else ""
-                    is_expired = "验证已过期" in poll_body or ticket_age >= 280
+                    is_expired = is_ticket_expired_response(poll_body) or ticket_age >= 280
 
                     if is_expired and (time.time() - overall_start < 1700):
                         print(f"[ALIPAY_AUTO_REFRESH] 检测到单号 {out_no} 已过期/临近过期 (已用时 {int(ticket_age)}s)，正在自动申请新单号...", flush=True)

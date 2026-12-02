@@ -8,8 +8,12 @@ from datetime import datetime, timezone, timedelta
 shanghai_tz = timezone(timedelta(hours=8))
 
 
+class CheckSignQueryError(Exception):
+    """查询当日打卡记录失败（网络异常或非 200 状态码），禁止盲目 Fail-Open"""
+
+
 # 查用户是否已经打卡
-def check_sign(check_sign_token, sign_type, userId=None, sign_info=None):
+def check_sign(check_sign_token, sign_type, userId=None, sign_info=None, plan_id=None):
     check_sign_url = "https://api.moguding.net:9000/attendence/clock/v2/listSynchro"
     # 获取当天的打卡信息
     search_start_time, search_end_time = get_current_day()
@@ -34,18 +38,33 @@ def check_sign(check_sign_token, sign_type, userId=None, sign_info=None):
     elif userId:
         headers["sign"] = create_sign(str(userId) + "student")
 
-    try:
-        response = requests.post(check_sign_url, json=data, headers=headers, verify=False, timeout=15)
-        response_data = response.json()
-    except Exception as e:
-        print(f"[CHECK_SIGN_WARN] 查询打卡记录网络异常: {e}", flush=True)
-        return False
+    response_data = None
+    last_err = None
+    for attempt in range(2):
+        try:
+            response = requests.post(check_sign_url, json=data, headers=headers, verify=False, timeout=15)
+            response_data = response.json()
+            last_err = None
+            break
+        except Exception as e:
+            last_err = e
+            print(f"[CHECK_SIGN_WARN] 查询打卡记录网络异常 ({attempt + 1}/2): {e}", flush=True)
+            if attempt == 0:
+                time.sleep(1.5)
+
+    if last_err is not None:
+        raise CheckSignQueryError(f"查询打卡记录网络异常: {last_err}") from last_err
 
     if is_token_expired_response(response_data):
         raise TokenExpiredError(response_data.get("msg", "token失效"))
 
+    if not isinstance(response_data, dict) or response_data.get("code") != 200:
+        err_code = response_data.get("code") if isinstance(response_data, dict) else "invalid"
+        err_msg = response_data.get("msg", "") if isinstance(response_data, dict) else str(response_data)
+        raise CheckSignQueryError(f"查询打卡记录接口返回异常: code={err_code}, msg={err_msg}")
+
     # 检查是否有过当天的同类型打卡记录
-    if not isinstance(response_data, dict) or 'data' not in response_data or not response_data['data']:
+    if not response_data.get("data"):
         print(f"[CHECK_SIGN] 今日({today_prefix})暂无 {sign_type} 打卡记录", flush=True)
         return False
     records = response_data["data"] if isinstance(response_data["data"], list) else []
@@ -68,6 +87,9 @@ def check_sign(check_sign_token, sign_type, userId=None, sign_info=None):
     print(f"[CHECK_SIGN] 服务端返回今日({today_prefix})记录数={len(records)} 摘要={summary}", flush=True)
     for record in records:
         if not isinstance(record, dict):
+            continue
+        rec_plan_id = record.get("planId")
+        if plan_id and rec_plan_id and str(rec_plan_id) != str(plan_id):
             continue
         rec_time = str(record.get("createTime", ""))
         if record.get("type") == sign_type and (not rec_time or rec_time.startswith(today_prefix)):
