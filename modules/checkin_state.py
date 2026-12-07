@@ -13,6 +13,12 @@ FALLBACK_SCHEDULE_MAP = {
     "13 3 * * *": "START",
     "23 11 * * *": "END",
 }
+SCHEDULE_SIGN_TYPE_MAP = {
+    "17 1 * * *": "START",
+    "13 3 * * *": "START",
+    "17 9 * * *": "END",
+    "23 11 * * *": "END",
+}
 SIGN_TYPE_CN = {
     "START": "上班",
     "END": "下班",
@@ -296,7 +302,14 @@ def should_run_fallback(
     )
 
 
-def _write_github_output(should_run: bool, is_fallback: bool):
+def resolve_schedule_sign_type(schedule_expr: str, event_name: str) -> str:
+    """根据 GitHub Actions 定时 cron 精准绑定上班(START)/下班(END)班次，免疫队列跨时延迟"""
+    if str(event_name or "").strip() != "schedule":
+        return ""
+    return SCHEDULE_SIGN_TYPE_MAP.get(str(schedule_expr or "").strip(), "")
+
+
+def _write_github_output(should_run: bool, is_fallback: bool, sign_type: str = ""):
     """若处于 GitHub Actions 环境，写入 steps outputs"""
     out_path = os.environ.get("GITHUB_OUTPUT", "").strip()
     if not out_path:
@@ -304,6 +317,7 @@ def _write_github_output(should_run: bool, is_fallback: bool):
     with open(out_path, "a", encoding="utf-8") as f:
         f.write(f"should_run={'true' if should_run else 'false'}\n")
         f.write(f"is_fallback={'true' if is_fallback else 'false'}\n")
+        f.write(f"sign_type={sign_type}\n")
 
 
 def main():
@@ -324,12 +338,13 @@ def main():
             event_name=ev,
             state_file=args.state_file,
         )
+        sign_type = resolve_schedule_sign_type(schedule_expr=sched, event_name=ev)
         print(
             f"[FALLBACK_GATE] event={ev!r} schedule={sched!r} "
-            f"should_run={should_run} is_fallback={is_fallback} -> {reason}",
+            f"should_run={should_run} is_fallback={is_fallback} sign_type={sign_type!r} -> {reason}",
             flush=True,
         )
-        _write_github_output(should_run, is_fallback)
+        _write_github_output(should_run, is_fallback, sign_type=sign_type)
 
 
 if __name__ == "__main__":

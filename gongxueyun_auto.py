@@ -17,7 +17,7 @@ _PROXY_RETRY_INSTALLED = False
 PROXY_FALLBACK_NOTICE = ""
 
 
-def _probe_proxy_health(proxy_url: str, attempts: int = 2, timeout: int = 12) -> bool:
+def _probe_proxy_health(proxy_url: str, attempts: int = 3, timeout: int = 12) -> bool:
     """
     轻量探测代理是否可稳定连通工学云 9000 端口，避免代理不可用时导致整次任务失败。
     可通过环境变量 SKIP_PROXY_PROBE=true 跳过（如单元测试场景）。
@@ -37,6 +37,8 @@ def _probe_proxy_health(proxy_url: str, attempts: int = 2, timeout: int = 12) ->
                 return True
         except Exception as e:
             print(f"[PROXY_PROBE {i}/{attempts}] 代理健康检查失败 ({type(e).__name__}: {e})", flush=True)
+            if i < attempts:
+                time.sleep(1.5)
         finally:
             try:
                 sess.close()
@@ -62,6 +64,7 @@ def _install_proxy_retry_patch(max_retries: int = 4, backoff_base: float = 2.0):
         requests.exceptions.Timeout,
     )
     non_idempotent_urls = (
+        "/attendence/clock/v6/save",
         "/practice/paper/v6/save",
         "/practice/paper/v5/save",
         "/practice/paper/v2/save",

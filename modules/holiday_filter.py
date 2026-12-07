@@ -4,6 +4,14 @@ import urllib.request
 from datetime import datetime, timezone, timedelta
 
 shanghai_tz = timezone(timedelta(hours=8))
+# 公历固定法定假日兜底表（所有外部节假日接口均不可达时的安全保护）
+FALLBACK_FIXED_HOLIDAYS = {
+    "01-01": "元旦",
+    "05-01": "劳动节",
+    "10-01": "国庆节",
+    "10-02": "国庆节",
+    "10-03": "国庆节",
+}
 
 
 def _is_saturday_workday_enabled():
@@ -111,6 +119,9 @@ def check_workday_status(dt=None):
         print(f"[HOLIDAY_API_WARN] timor.tech API 请求失败: {e}，启用内置兜底规则...", flush=True)
 
     # 4. 兜底本地规则（若所有外部 API 均不可达）
+    mm_dd = dt.strftime("%m-%d")
+    if mm_dd in FALLBACK_FIXED_HOLIDAYS:
+        return False, f"今日为法定节假日【{FALLBACK_FIXED_HOLIDAYS[mm_dd]}放假】（本地兜底规则），自动跳过打卡"
     if weekday == 6:
         return False, "今日为周日休息日（本地规则），自动跳过打卡"
     if weekday == 5:

@@ -15,9 +15,11 @@ from modules import (
     get_login_token,
     checkin_state,
     send_sign_in,
+    send_sign_in_threading,
     report_manager,
     check_sign_in,
     get_plan_id,
+    msg_pusher,
 )
 
 class TestCompatAdapter(unittest.TestCase):
@@ -644,6 +646,124 @@ class TestCompatAdapter(unittest.TestCase):
 
         mock_save.assert_not_called()
         self.assertEqual(send_sign_in.global_sign_outcomes[0]["status"], "already_signed")
+
+    def test_save_user_info_verifies_on_timeout_and_refreshes_401_in_poll(self):
+        user = {"phone": "13800138000", "city": "杭州市", "area": "西湖区", "desc": ""}
+
+        # 场景 A：首次提交超时，服务端复核确认已入库，立即返回成功不再重发
+        mock_sess_a = MagicMock()
+        mock_sess_a.post.side_effect = requests.exceptions.ReadTimeout("timeout")
+        with (
+            patch("modules.save_user_info.requests.Session", return_value=mock_sess_a),
+            patch("modules.save_user_info.time.sleep"),
+            patch("modules.save_user_info.clear_out_reg"),
+        ):
+            res_a, _, _ = save_user_info.save_user_info(
+                user, "u1", "tok", "plan1", "浙江省", "测试地址",
+                verify_exists_fn=lambda: True,
+            )
+        self.assertEqual(mock_sess_a.post.call_count, 1)
+        self.assertEqual(res_a.json()["code"], 200)
+
+        # 场景 B：30 分钟轮询期间遇 401 token失效，自动调用 refresh_auth_fn 后成功入库
+        resp_304 = MagicMock(status_code=200, text='{"code":200,"msg":"304","data":"需核验"}')
+        resp_ticket = MagicMock(status_code=200, text='{"code":200,"msg":"success","data":{"outRegisterNo":"NO1","registerUrl":"alipays://1"}}')
+        resp_ticket.json.return_value = {"code": 200, "msg": "success", "data": {"outRegisterNo": "NO1", "registerUrl": "alipays://1"}}
+        resp_401 = MagicMock(status_code=200, text='{"code":401,"msg":"token失效"}')
+        resp_ok = MagicMock(status_code=200, text='{"code":200,"msg":"success","data":{"attendanceId":"att1"}}')
+
+        mock_sess_b = MagicMock()
+        mock_sess_b.post.side_effect = [resp_304, resp_ticket, resp_401, resp_ok]
+        refresh_mock = MagicMock(return_value={"token": "fresh_tok", "userId": "u1"})
+        with (
+            patch("modules.save_user_info.requests.Session", return_value=mock_sess_b),
+            patch("modules.save_user_info.time.sleep"),
+            patch("modules.save_user_info.persist_out_reg"),
+            patch("modules.save_user_info.clear_out_reg") as mock_clear,
+            patch("modules.save_user_info.download_alipay_qr", return_value=None),
+            patch("modules.save_user_info.dispatch_cloud_notice", return_value=None),
+            patch("modules.save_user_info.popup_windows_notice"),
+        ):
+            res_b, _, _ = save_user_info.save_user_info(
+                user, "u1", "expired_tok", "plan1", "浙江省", "测试地址",
+                refresh_auth_fn=refresh_mock,
+            )
+        refresh_mock.assert_called_once()
+        mock_clear.assert_called()
+        self.assertIs(res_b, resp_ok)
+
+    def test_proxy_retry_patch_skips_clock_save(self):
+        orig_session_request = requests.Session.request
+        orig_installed = gongxueyun_auto._PROXY_RETRY_INSTALLED
+        try:
+            fake_base_request = MagicMock(side_effect=requests.exceptions.ReadTimeout("timeout"))
+            requests.Session.request = fake_base_request
+            gongxueyun_auto._PROXY_RETRY_INSTALLED = False
+
+            with patch("gongxueyun_auto.time.sleep"):
+                gongxueyun_auto._install_proxy_retry_patch(max_retries=4, backoff_base=0.1)
+                sess = requests.Session()
+                with self.assertRaises(requests.exceptions.ReadTimeout):
+                    sess.post("https://api.moguding.net:9000/attendence/clock/v6/save")
+            self.assertEqual(fake_base_request.call_count, 1)
+        finally:
+            requests.Session.request = orig_session_request
+            gongxueyun_auto._PROXY_RETRY_INSTALLED = orig_installed
+
+    def test_schedule_sign_type_locks_cron_shift(self):
+        self.assertEqual(checkin_state.resolve_schedule_sign_type("17 1 * * *", "schedule"), "START")
+        self.assertEqual(checkin_state.resolve_schedule_sign_type("13 3 * * *", "schedule"), "START")
+        self.assertEqual(checkin_state.resolve_schedule_sign_type("17 9 * * *", "schedule"), "END")
+        self.assertEqual(checkin_state.resolve_schedule_sign_type("23 11 * * *", "schedule"), "END")
+        self.assertEqual(checkin_state.resolve_schedule_sign_type("17 1 * * *", "workflow_dispatch"), "")
+
+    def test_send_sign_in_does_not_mutate_user_and_threading_handles_missing_keys(self):
+        orig_lat, orig_lng = "30.274085", "120.155070"
+        users = [{
+            "phone": "13800138000",
+            "password": "pwd",
+            "remark": "Test",
+            "province": "浙江省",
+            "address": "测试地址",
+            "latitude": orig_lat,
+            "longitude": orig_lng,
+        }]
+        ok_resp = MagicMock(status_code=200, text='{"code":200,"msg":"success","data":{"createTime":"2026-12-08 09:00:00"}}')
+        ok_resp.json.return_value = {"code": 200, "msg": "success", "data": {"createTime": "2026-12-08 09:00:00"}}
+        os.environ["SIGN_TYPE"] = "START"
+        os.environ["FORCE_CHECKIN"] = "false"
+        os.environ["IS_FALLBACK_RUN"] = "false"
+
+        with (
+            patch("modules.send_sign_in.get_token", return_value={"token": "tok", "userId": "u1"}),
+            patch("modules.send_sign_in.get_plan_id", return_value="plan1"),
+            patch("modules.send_sign_in.check_sign", return_value=False),
+            patch("modules.send_sign_in.save_user_info", return_value=(ok_resp, ok_resp.text, ok_resp)),
+        ):
+            res = send_sign_in_threading.send_sign_in_threading(users)
+
+        self.assertEqual(users[0]["latitude"], orig_lat)
+        self.assertEqual(users[0]["longitude"], orig_lng)
+        self.assertEqual(len(res), 1)
+        self.assertIn("成功", res[0])
+
+    def test_msg_pusher_dashboard_prioritizes_failure_over_partial_success(self):
+        html = msg_pusher.build_dashboard_html(
+            "工学云打卡通知[1/2]",
+            "[User1]成功！\n[User2]打卡失败, 错误原因: 超时",
+        )
+        self.assertIn("部分成功(存在异常)", html)
+        self.assertNotIn(">打卡成功<", html)
+
+    def test_holiday_filter_offline_fixed_holiday_protection(self):
+        with patch("urllib.request.urlopen", side_effect=OSError("all apis down")):
+            ok_ny, msg_ny = holiday_filter.check_workday_status(datetime(2027, 1, 1))
+            self.assertFalse(ok_ny)
+            self.assertIn("元旦", msg_ny)
+
+            ok_nat, msg_nat = holiday_filter.check_workday_status(datetime(2026, 10, 1))
+            self.assertFalse(ok_nat)
+            self.assertIn("国庆节", msg_nat)
 
 if __name__ == "__main__":
     unittest.main()

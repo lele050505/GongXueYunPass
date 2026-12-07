@@ -12,10 +12,25 @@ def build_dashboard_html(title, content, sign_type="打卡", extra_stats=None):
     now_str = datetime.now(shanghai_tz).strftime("%Y-%m-%d %H:%M:%S")
     weekday_cn = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"][datetime.now(shanghai_tz).weekday()]
     
-    # 提取状态标签颜色
-    is_success = "成功" in content or "通过" in content or "已打过" in content
-    status_color = "#52c41a" if is_success else ("#faad14" if "验证" in content else "#f5222d")
-    status_text = "打卡成功" if is_success else ("需要人脸核验" if "验证" in content else "打卡异常")
+    # 提取状态标签颜色（优先识别失败/超时/异常关键词，防止混合结果掩盖告警）
+    has_failure = any(k in content for k in ("失败", "异常", "超时", "错误"))
+    has_auth = any(k in content for k in ("验证", "人脸核验", "安全验证"))
+    has_success = any(k in content for k in ("成功", "通过", "已打过"))
+    if has_failure and has_success:
+        status_color = "#faad14"
+        status_text = "部分成功(存在异常)"
+    elif has_failure:
+        status_color = "#f5222d"
+        status_text = "打卡异常"
+    elif has_success:
+        status_color = "#52c41a"
+        status_text = "打卡成功"
+    elif has_auth:
+        status_color = "#faad14"
+        status_text = "需要人脸核验"
+    else:
+        status_color = "#f5222d"
+        status_text = "打卡异常"
 
     html = f"""
     <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;max-width:560px;margin:0 auto;border:1px solid #e8e8e8;border-radius:12px;overflow:hidden;box-shadow:0 2px 8px rgba(0,0,0,0.06);">
@@ -67,12 +82,12 @@ def push_to_pushplus(users, title, content, token, sign_type="打卡"):
         result = resp.json()
         if result.get("code") == 200:
             for user in users:
-                dprint(f'[{user["remark"]}/{user["phone"]}]', end="")
+                dprint(f'[{user.get("remark", "")}/{user.get("phone", "")}]', end="")
                 print(f"√ 微信消息推送成功！", end="")
                 dprint(f"响应内容: {resp.text}")
         else:
             for user in users:
-                dprint(f'[{user["remark"]}/{user["phone"]}]', end="")
+                dprint(f'[{user.get("remark", "")}/{user.get("phone", "")}]', end="")
                 print(f"X 微信消息推送失败！", end="")
                 dprint(f"响应内容: {resp.text}")
     except Exception as e:

@@ -2,9 +2,21 @@ import json, time, requests, os, urllib3, urllib.parse, urllib.request
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 from modules.map_headers import header_user_agent
 from modules.crypto_aes import aes_encrypt, create_sign
+from modules.checkin_state import is_token_expired_response
 
 # 全局收集 304 安全验证详情
 latest_auth_info = {}
+
+
+class _VerifiedSuccessResponse:
+    """当打卡写请求超时但经服务端复核确认已入库时返回的轻量成功响应"""
+
+    def __init__(self):
+        self.status_code = 200
+        self.text = '{"code":200,"msg":"success","data":{"verified":true}}'
+
+    def json(self):
+        return {"code": 200, "msg": "success", "data": {"verified": True}}
 
 
 def _parse_json_dict(text: str):
@@ -84,6 +96,17 @@ def persist_out_reg(out_no):
             f.write(out_no)
     except Exception:
         pass
+
+
+def clear_out_reg():
+    """清理已过期或已使用完毕的持久化验证单号，避免下次打卡携带毒丸单号"""
+    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    txt_path = os.path.join(base_dir, "out_register_no.txt")
+    if os.path.exists(txt_path):
+        try:
+            os.remove(txt_path)
+        except Exception:
+            pass
 
 def download_alipay_qr(reg_url):
     try:
@@ -229,11 +252,13 @@ def save_user_info(
     signType="START",
     device="Android",
     latitude=None,
-    longitude=None
+    longitude=None,
+    verify_exists_fn=None,
+    refresh_auth_fn=None,
 ):
     global latest_auth_info
     url = "https://api.moguding.net:9000/attendence/clock/v6/save"
-    text = device + signType + planId + userId + address
+    text = device + signType + planId + str(userId) + address
     headers = {
         "roleKey": "student",
         "version": "v6.0",
@@ -268,9 +293,59 @@ def save_user_info(
         "outRegisterNo": out_reg if out_reg else None
     }
 
-    res = session.post(url, headers=headers, json=data, verify=False, timeout=25)
+    def _apply_refreshed_auth() -> bool:
+        nonlocal userId, token, text
+        if refresh_auth_fn is None:
+            return False
+        try:
+            refreshed = refresh_auth_fn()
+        except Exception as ref_err:
+            print(f"[CLOCK_AUTH_WARN] 刷新登录凭证失败: {ref_err}", flush=True)
+            return False
+        if not isinstance(refreshed, dict) or not refreshed.get("token") or not refreshed.get("userId"):
+            return False
+        userId = refreshed["userId"]
+        token = refreshed["token"]
+        text = device + signType + planId + str(userId) + address
+        new_sign = create_sign(text)
+        headers["authorization"] = token
+        headers["sign"] = new_sign
+        data["sign"] = new_sign
+        print("[CLOCK_AUTH] 打卡流程中已成功刷新登录凭证", flush=True)
+        return True
+
+    def _post_clock_once():
+        nonlocal session
+        try:
+            return session.post(url, headers=headers, json=data, verify=False, timeout=25)
+        except Exception as first_err:
+            print(f"[CLOCK_SAVE_WARN] 打卡提交遇网络/代理异常 ({first_err})，先复核服务端状态防重复...", flush=True)
+            if verify_exists_fn is None:
+                raise
+            time.sleep(1.5)
+            try:
+                if verify_exists_fn():
+                    print("[CLOCK_SAVE_VERIFIED] 复核确认服务端今日已成功入库，直接跳过重试防重复！", flush=True)
+                    return _VerifiedSuccessResponse()
+            except Exception as verify_err:
+                raise RuntimeError(f"打卡提交异常且无法复核服务端状态，保守中止防重复: {verify_err}") from first_err
+            try:
+                session.close()
+            except Exception:
+                pass
+            session = requests.Session()
+            data["t"] = aes_encrypt(str(int(time.time() * 1000)))
+            return session.post(url, headers=headers, json=data, verify=False, timeout=25)
+
+    res = _post_clock_once()
+    if is_token_expired_response(_parse_json_dict(res.text)) and _apply_refreshed_auth():
+        data["t"] = aes_encrypt(str(int(time.time() * 1000)))
+        res = _post_clock_once()
+
     res_text = res.text
     print(f"[CLOCK_API_FIRST] status={res.status_code} body={res.text}", flush=True)
+    if is_clock_save_success(res.text):
+        clear_out_reg()
 
     if is_304_risk_response(res.text):
         h2 = headers.copy()
@@ -279,20 +354,27 @@ def save_user_info(
 
         def fetch_new_alipay_ticket():
             nonlocal session
-            try:
-                r_create = session.post(alipay_url, headers=h2, json={}, verify=False, timeout=20)
-                j = r_create.json()
-                print(f"[ALIPAY_304_CREATE] {r_create.text}", flush=True)
-                if j.get("code") == 200 and isinstance(j.get("data"), dict):
-                    data_dict = j["data"]
-                    return data_dict.get("outRegisterNo"), data_dict.get("registerUrl")
-            except Exception as ex:
-                print(f"[ALIPAY_304_CREATE_ERROR] {ex}", flush=True)
+            for attempt_idx in range(2):
                 try:
-                    session.close()
-                except Exception:
-                    pass
-                session = requests.Session()
+                    h2["authorization"] = headers["authorization"]
+                    h2["sign"] = headers["sign"]
+                    r_create = session.post(alipay_url, headers=h2, json={}, verify=False, timeout=20)
+                    j = r_create.json()
+                    print(f"[ALIPAY_304_CREATE] {r_create.text}", flush=True)
+                    if is_token_expired_response(j) and attempt_idx == 0 and _apply_refreshed_auth():
+                        continue
+                    if j.get("code") == 200 and isinstance(j.get("data"), dict):
+                        data_dict = j["data"]
+                        return data_dict.get("outRegisterNo"), data_dict.get("registerUrl")
+                    return None, None
+                except Exception as ex:
+                    print(f"[ALIPAY_304_CREATE_ERROR] {ex}", flush=True)
+                    try:
+                        session.close()
+                    except Exception:
+                        pass
+                    session = requests.Session()
+                    return None, None
             return None, None
 
         try:
@@ -355,6 +437,10 @@ def save_user_info(
                         session = requests.Session()
 
                     if res_poll is not None:
+                        if is_token_expired_response(_parse_json_dict(res_poll.text)):
+                            print("[ALIPAY_AUTO_POLL] 轮询期间检测到 token 失效，正在自动刷新登录凭证...", flush=True)
+                            if _apply_refreshed_auth():
+                                continue
                         poll_ok = is_clock_save_success(res_poll.text)
                         if attempt % 5 == 0 or poll_ok:
                             elapsed_total = int(time.time() - overall_start)
@@ -366,6 +452,7 @@ def save_user_info(
                             res_text = res_poll.text
                             latest_auth_info = {}
                             verified_success = True
+                            clear_out_reg()
                             popup_windows_notice(
                                 "工学云自动打卡成功",
                                 f"已检测到支付宝验证通过，工学云打卡已自动完成！\\n响应: {res_text}",
@@ -425,6 +512,8 @@ def save_user_info(
                         else:
                             print(f"[ALIPAY_AUTO_REFRESH_WARN] 申请新单号失败，将在下个周期重试", flush=True)
 
+                if not verified_success:
+                    clear_out_reg()
                 # 4. 若通过 GitHub Issue 发起通知，打卡完成后自动更新并关闭相关的 Issue
                 gh_token = os.getenv("GITHUB_TOKEN")
                 gh_repo = os.getenv("GITHUB_REPOSITORY")
