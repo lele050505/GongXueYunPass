@@ -6,6 +6,11 @@ from modules.checkin_state import is_token_expired_response
 
 # 全局收集 304 安全验证详情
 latest_auth_info = {}
+# 续期后旧单号宽限并行轮询时长（秒），避免用户在临近续期边界刷完旧链接却被丢弃
+GRACE_WINDOW_SECONDS = 60
+# 触发「验证环境异常」立即换单的最小冷却间隔（秒）与最大换单次数，防止极端场景刷屏
+ENV_REFRESH_COOLDOWN_SECONDS = 20
+MAX_ENV_ERROR_REFRESHES = 6
 
 
 class _VerifiedSuccessResponse:
@@ -67,6 +72,19 @@ def is_ticket_expired_response(resp_text: str) -> bool:
         msg = str(parsed.get("msg") or "")
         return "验证已过期" in msg
     return "验证已过期" in str(resp_text or "")
+
+
+def is_ticket_invalid_env_response(resp_text: str) -> bool:
+    """判断核验轮询响应是否提示当前单号因环境异常/失效而被服务端永久作废"""
+    keywords = ("验证环境异常", "请在签到地重新验证", "验证已失效", "单号无效")
+    parsed = _parse_json_dict(resp_text)
+    if parsed is not None:
+        if parsed.get("code") == 200:
+            return False
+        msg = str(parsed.get("msg") or "")
+        return any(kw in msg for kw in keywords)
+    text_str = str(resp_text or "")
+    return any(kw in text_str for kw in keywords)
 
 def get_saved_out_reg(user=None):
     if user and user.get("outRegisterNo"):
@@ -136,7 +154,7 @@ def popup_windows_notice(title, message, timeout_sec=12):
     except Exception:
         pass
 
-def dispatch_cloud_notice(out_no, reg_url, sign_type="打卡", is_refresh=False):
+def dispatch_cloud_notice(out_no, reg_url, sign_type="打卡", is_refresh=False, refresh_reason=""):
     """
     云端/本地多渠道即时推送实名核验链接：
     1. GitHub Issue 自动触发邮件和手机 App 推送 (无需额外密码)
@@ -159,15 +177,17 @@ def dispatch_cloud_notice(out_no, reg_url, sign_type="打卡", is_refresh=False)
             issue_title = f"【工学云{sign_type}】请在手机上点击链接完成人脸安全验证"
             if is_refresh:
                 issue_title = f"【工学云{sign_type}】验证已自动续期，请用最新链接完成人脸核验"
+            reason_md = f"\n> ⚠️ **刷新原因**：{refresh_reason}\n" if refresh_reason else ""
             issue_body = (
                 f"## 📱 工学云打卡安全验证提醒\n\n"
                 f"GitHub Actions 云端正在执行工学云 **{sign_type}** 任务。\n"
-                f"因工学云风控检测到云服务器访问，需进行一次手机实名/人脸核验：\n\n"
+                f"因工学云风控检测到云服务器访问，需进行一次手机实名/人脸核验：\n"
+                f"{reason_md}\n"
                 f"- **最新验证单号**: `{out_no}`\n"
                 f"- **👉 支付宝核验直跳链接**:\n```text\n{reg_url}\n```\n\n"
                 f"> ⏱️ **云端后台已开启长效自动续期（总计最长等待 30 分钟）**\n"
-                f"> 平台官方单号每 5 分钟失效一次，若过期云端将**自动刷新单号并更新通知**。\n"
-                f"> 您在手机上随时点击**最新链接**在支付宝完成人脸核验，云端将**自动完成打卡**并关闭本通知！"
+                f"> 平台官方单号每 5 分钟失效一次，若过期或触发环境异常，云端将**自动刷新单号并更新通知**。\n"
+                f"> 请在收到最新链接后尽量在 **30 秒内**完成支付宝刷脸，云端将**自动完成打卡**并关闭本通知！"
             )
             r = requests.post(
                 f"https://api.github.com/repos/{gh_repo}/issues",
@@ -207,14 +227,22 @@ def dispatch_cloud_notice(out_no, reg_url, sign_type="打卡", is_refresh=False)
                     f"</div>"
                 )
             refresh_badge = "（已自动续期最新链接）" if is_refresh else ""
+            reason_html = ""
+            if refresh_reason:
+                reason_html = (
+                    f"<div style='background:#fff2f0;border:1px solid #ffccc7;border-radius:8px;padding:10px 12px;margin:10px 0;font-size:13px;color:#cf1322;text-align:left;'>"
+                    f"  <b>⚠️ 刷新原因：</b>{refresh_reason}"
+                    f"</div>"
+                )
             content_html = (
                 f"<h3>工学云{sign_type}安全核验提醒{refresh_badge}</h3>"
-                f"<p style='color:#666;'>检测到需要支付宝人脸/实名验证，云端后台已开启 <b>自动续期轮询</b>（最长等待 30 分钟）：</p>"
+                f"{reason_html}"
+                f"<p style='color:#666;'>检测到需要支付宝人脸/实名验证，云端后台已开启 <b>自动续期轮询</b>（最长等待 30 分钟，建议收到后 <b>30 秒内</b>完成刷脸）：</p>"
                 f"<div style='background:#f0f5ff;border:1px solid #adc6ff;border-radius:10px;padding:14px;margin:12px 0;text-align:center;'>"
                 f"  <a href='{alipay_ds_url}' style='display:inline-block;background:#1677ff;color:#ffffff;font-size:16px;font-weight:bold;padding:12px 24px;border-radius:24px;text-decoration:none;'>👉 点击直跳支付宝刷脸</a>"
                 f"</div>"
                 f"{pages_jump_html}"
-                f"<p style='font-size:12px;color:#8c8c8c;'>最新单号: {out_no}<br>如超 5 分钟未刷脸，云端会自动刷新链接。请随时点击最新一条通知完成刷脸，刷脸后数秒内自动打卡入库。</p>"
+                f"<p style='font-size:12px;color:#8c8c8c;'>最新单号: {out_no}<br>如超时或遇环境异常，云端会自动刷新链接。请点击最新一条通知完成刷脸，刷脸后数秒内自动打卡入库。</p>"
             )
             r = requests.post(pp_url, json={
                 "token": push_key,
@@ -352,8 +380,15 @@ def save_user_info(
         h2["client_id"] = "428a8310cd442757ae699df5d89vmgh"
         alipay_url = url.replace("/attendence/clock/v6/save", "/usercenter/alipay/v1/createAxdjk")
 
-        def fetch_new_alipay_ticket():
+        def fetch_new_alipay_ticket(reset_session: bool = False):
             nonlocal session
+            if reset_session:
+                # 续期或环境异常换单前主动重置会话，避免复用已过期或受损的短效代理旧连接
+                try:
+                    session.close()
+                except Exception:
+                    pass
+                session = requests.Session()
             for attempt_idx in range(2):
                 try:
                     h2["authorization"] = headers["authorization"]
@@ -408,22 +443,30 @@ def save_user_info(
                 issue_id = dispatch_cloud_notice(out_no, reg_url, sign_type=display_type, is_refresh=False)
                 active_issue_ids = [issue_id] if issue_id else []
 
-                # 3. 统一轮询等待用户在手机端完成验证 (最长等待 30 分钟，遇单号过期自动无缝续期)
+                # 3. 统一轮询等待用户在手机端完成验证 (最长等待 30 分钟，遇单号过期/环境异常自动续期，续期后保留旧单号 60 秒宽限期)
                 print("[ALIPAY_AUTO_POLL] 正在等待手机支付宝完成验证 (长效自动续期，最长等待 30 分钟，每 8 秒自动检测一次)...", flush=True)
                 verified_success = False
                 current_ticket_start = time.time()
                 overall_start = time.time()
+                grace_out_no = ""
+                grace_expire_at = 0.0
+                env_refresh_count = 0
+                last_poll_body = ""
+
+                def _poll_with_ticket(ticket_no: str):
+                    nonlocal session
+                    data["outRegisterNo"] = ticket_no
+                    data["t"] = aes_encrypt(str(int(time.time() * 1000)))
+                    data["sign"] = create_sign(text)
+                    return session.post(url, headers=headers, json=data, verify=False, timeout=20)
 
                 attempt = 0
                 while time.time() - overall_start < 1800:
                     attempt += 1
                     time.sleep(8)
-                    data["outRegisterNo"] = out_no
-                    data["t"] = aes_encrypt(str(int(time.time() * 1000)))
-                    data["sign"] = create_sign(text)
                     res_poll = None
                     try:
-                        res_poll = session.post(url, headers=headers, json=data, verify=False, timeout=20)
+                        res_poll = _poll_with_ticket(out_no)
                     except Exception as poll_err:
                         elapsed_total = int(time.time() - overall_start)
                         print(
@@ -442,9 +485,11 @@ def save_user_info(
                             if _apply_refreshed_auth():
                                 continue
                         poll_ok = is_clock_save_success(res_poll.text)
-                        if attempt % 5 == 0 or poll_ok:
+                        body_changed = res_poll.text != last_poll_body
+                        if attempt % 5 == 0 or poll_ok or body_changed:
                             elapsed_total = int(time.time() - overall_start)
                             print(f"[ALIPAY_AUTO_POLL #{attempt} / {elapsed_total}s] status={res_poll.status_code} body={res_poll.text}", flush=True)
+                            last_poll_body = res_poll.text
 
                         # 成功入库
                         if poll_ok:
@@ -460,18 +505,89 @@ def save_user_info(
                             )
                             break
 
-                    # 检测单号是否已在工学云服务端过期（或当前单号已持续超过 280 秒）
-                    ticket_age = time.time() - current_ticket_start
-                    poll_body = res_poll.text if res_poll is not None else ""
-                    is_expired = is_ticket_expired_response(poll_body) or ticket_age >= 280
+                    # 宽限期兼容：若刚刚定时续期换过单，60 秒内同步兼容上一个未作废的旧单号，防止用户卡在续期边界白刷脸
+                    if grace_out_no:
+                        if time.time() >= grace_expire_at:
+                            grace_out_no = ""
+                        else:
+                            try:
+                                res_grace = _poll_with_ticket(grace_out_no)
+                                if is_clock_save_success(res_grace.text):
+                                    elapsed_total = int(time.time() - overall_start)
+                                    print(
+                                        f"[ALIPAY_AUTO_POLL #{attempt} / {elapsed_total}s] 通过宽限期旧单号({grace_out_no})检测到验证通过！body={res_grace.text}",
+                                        flush=True,
+                                    )
+                                    res = res_grace
+                                    res_text = res_grace.text
+                                    latest_auth_info = {}
+                                    verified_success = True
+                                    clear_out_reg()
+                                    popup_windows_notice(
+                                        "工学云自动打卡成功",
+                                        f"已检测到支付宝验证通过，工学云打卡已自动完成！\\n响应: {res_text}",
+                                        timeout_sec=15
+                                    )
+                                    break
+                                if is_ticket_expired_response(res_grace.text) or is_ticket_invalid_env_response(res_grace.text):
+                                    grace_out_no = ""
+                            except Exception as grace_err:
+                                print(f"[ALIPAY_GRACE_POLL_WARN] 宽限期旧单号轮询波动（已忽略继续）: {grace_err}", flush=True)
+                                try:
+                                    session.close()
+                                except Exception:
+                                    pass
+                                session = requests.Session()
 
-                    if is_expired and (time.time() - overall_start < 1700):
-                        print(f"[ALIPAY_AUTO_REFRESH] 检测到单号 {out_no} 已过期/临近过期 (已用时 {int(ticket_age)}s)，正在自动申请新单号...", flush=True)
-                        new_out_no, new_reg_url = fetch_new_alipay_ticket()
+                    # 检测单号是否已过期、临近过期（满 280 秒），或触发「验证环境异常」已被服务端作废
+                    now_ts = time.time()
+                    ticket_age = now_ts - current_ticket_start
+                    poll_body = res_poll.text if res_poll is not None else ""
+                    is_server_expired = is_ticket_expired_response(poll_body)
+                    is_env_invalid = is_ticket_invalid_env_response(poll_body)
+                    is_expired = is_server_expired or ticket_age >= 280
+                    should_env_refresh = (
+                        is_env_invalid
+                        and ticket_age >= ENV_REFRESH_COOLDOWN_SECONDS
+                        and env_refresh_count < MAX_ENV_ERROR_REFRESHES
+                    )
+
+                    if (is_expired or should_env_refresh) and (now_ts - overall_start < 1700):
+                        old_out_no = out_no
+                        refresh_reason = ""
+                        if should_env_refresh and not is_expired:
+                            env_refresh_count += 1
+                            refresh_reason = (
+                                "上一验证单号触发「验证环境异常」（多因短效代理 IP 在刷脸期间切换），"
+                                "已立即废弃旧单号并申请新链接，请用本条最新链接尽量在 30 秒内完成刷脸。"
+                            )
+                            print(
+                                f"[ALIPAY_AUTO_REFRESH] 检测到单号 {old_out_no} 触发环境异常 (已用时 {int(ticket_age)}s, 第 {env_refresh_count}/{MAX_ENV_ERROR_REFRESHES} 次立即换单)，正在立即申请新单号...",
+                                flush=True,
+                            )
+                        else:
+                            print(
+                                f"[ALIPAY_AUTO_REFRESH] 检测到单号 {old_out_no} 已过期/临近过期 (已用时 {int(ticket_age)}s)，正在自动申请新单号...",
+                                flush=True,
+                            )
+
+                        new_out_no, new_reg_url = fetch_new_alipay_ticket(reset_session=True)
                         if new_out_no and new_reg_url:
+                            # 仅当旧单号尚未被服务端明确判废/判过期时，将其放入 60 秒宽限期继续兜底轮询
+                            if not is_server_expired and not is_env_invalid:
+                                grace_out_no = old_out_no
+                                grace_expire_at = time.time() + GRACE_WINDOW_SECONDS
+                                print(
+                                    f"[ALIPAY_AUTO_REFRESH] 已为旧单号 {grace_out_no} 开启 {GRACE_WINDOW_SECONDS}s 宽限期兼容轮询",
+                                    flush=True,
+                                )
+                            else:
+                                grace_out_no = ""
+
                             out_no = new_out_no
                             reg_url = new_reg_url
                             current_ticket_start = time.time()
+                            last_poll_body = ""
                             latest_auth_info = {
                                 "outRegisterNo": out_no,
                                 "registerUrl": reg_url
@@ -481,7 +597,13 @@ def save_user_info(
                             print(f"[ALIPAY_AUTO_REFRESH] 最新验证链接: {reg_url}", flush=True)
 
                             # 重新推送最新通知，并自动关闭刚过期的上一条 Issue，避免点错旧链接
-                            new_issue_id = dispatch_cloud_notice(out_no, reg_url, sign_type=display_type, is_refresh=True)
+                            new_issue_id = dispatch_cloud_notice(
+                                out_no,
+                                reg_url,
+                                sign_type=display_type,
+                                is_refresh=True,
+                                refresh_reason=refresh_reason,
+                            )
                             if new_issue_id:
                                 gh_token_tmp = os.getenv("GITHUB_TOKEN")
                                 gh_repo_tmp = os.getenv("GITHUB_REPOSITORY")
@@ -491,12 +613,17 @@ def save_user_info(
                                         "Accept": "application/vnd.github.v3+json",
                                         "User-Agent": "GongXueYun-Notifier"
                                     }
+                                    close_reason_txt = (
+                                        "触发「验证环境异常」已作废"
+                                        if (should_env_refresh and not is_expired)
+                                        else "已过期"
+                                    )
                                     for old_id in list(active_issue_ids):
                                         try:
                                             requests.post(
                                                 f"https://api.github.com/repos/{gh_repo_tmp}/issues/{old_id}/comments",
                                                 headers=gh_h,
-                                                json={"body": f"🔄 该验证单号已过期，云端已自动续期并生成最新链接，请移步至最新 Issue #{new_issue_id} 完成人脸核验。"},
+                                                json={"body": f"🔄 该验证单号{close_reason_txt}，云端已自动生成最新链接，请移步至最新 Issue #{new_issue_id} 完成人脸核验。"},
                                                 timeout=8
                                             )
                                             requests.patch(

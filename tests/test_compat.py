@@ -765,5 +765,153 @@ class TestCompatAdapter(unittest.TestCase):
             self.assertFalse(ok_nat)
             self.assertIn("国庆节", msg_nat)
 
+    def test_ticket_invalid_env_detection(self):
+        self.assertTrue(
+            save_user_info.is_ticket_invalid_env_response(
+                '{"code":500,"msg":"验证环境异常，请在签到地重新验证"}'
+            )
+        )
+        self.assertTrue(
+            save_user_info.is_ticket_invalid_env_response(
+                '{"code":500,"msg":"验证已失效，请重新验证"}'
+            )
+        )
+        self.assertFalse(
+            save_user_info.is_ticket_invalid_env_response('{"code":500,"msg":"人脸核验失败"}')
+        )
+        self.assertFalse(
+            save_user_info.is_ticket_invalid_env_response(
+                '{"code":200,"msg":"success","data":{"attendanceId":"abc"}}'
+            )
+        )
+
+    def test_304_poll_immediately_refreshes_on_env_error_without_dead_grace(self):
+        fake_clock = {"t": 1000.0}
+
+        def fake_time():
+            return fake_clock["t"]
+
+        def fake_sleep(sec):
+            fake_clock["t"] += sec
+
+        def mk_resp(payload):
+            r = MagicMock(status_code=200, text=json.dumps(payload, ensure_ascii=False))
+            r.json.return_value = payload
+            return r
+
+        seen_tickets = []
+        create_seq = iter([
+            mk_resp({"code": 200, "msg": "success", "data": {"outRegisterNo": "T1", "registerUrl": "alipays://t1"}}),
+            mk_resp({"code": 200, "msg": "success", "data": {"outRegisterNo": "T2", "registerUrl": "alipays://t2"}}),
+        ])
+
+        def fake_post(self_sess, url, **kwargs):
+            if "createAxdjk" in url:
+                return next(create_seq)
+            ticket = (kwargs.get("json") or {}).get("outRegisterNo")
+            seen_tickets.append(ticket)
+            if ticket is None:
+                return mk_resp({"code": 200, "msg": "304", "data": "风险操作"})
+            if ticket == "T1":
+                if fake_clock["t"] < 1020.0:
+                    return mk_resp({"code": 500, "msg": "人脸核验失败"})
+                return mk_resp({"code": 500, "msg": "验证环境异常，请在签到地重新验证"})
+            if ticket == "T2":
+                return mk_resp({"code": 200, "msg": "success", "data": {"attendanceId": "ok-env-refresh"}})
+            return mk_resp({"code": 500, "msg": "unexpected"})
+
+        notices = []
+
+        def fake_notice(out_no, reg_url, sign_type="打卡", is_refresh=False, refresh_reason=""):
+            notices.append((out_no, is_refresh, refresh_reason))
+            return None
+
+        user = {"city": "杭州市", "area": "西湖区", "desc": "测试"}
+        with (
+            patch.object(save_user_info.requests.Session, "post", fake_post),
+            patch("modules.save_user_info.time.time", side_effect=fake_time),
+            patch("modules.save_user_info.time.sleep", side_effect=fake_sleep),
+            patch("modules.save_user_info.dispatch_cloud_notice", side_effect=fake_notice),
+            patch("modules.save_user_info.download_alipay_qr", return_value=None),
+            patch("modules.save_user_info.popup_windows_notice"),
+            patch("modules.save_user_info.persist_out_reg"),
+            patch("modules.save_user_info.clear_out_reg"),
+            patch("modules.save_user_info.get_saved_out_reg", return_value=""),
+        ):
+            _, text, _ = save_user_info.save_user_info(
+                user, "u1", "tok", "p1", "浙江省", "测试地址", signType="END"
+            )
+
+        self.assertTrue(save_user_info.is_clock_save_success(text))
+        # 验证在远小于 280s（约 32s）时就立即完成了换单并打卡成功
+        self.assertLess(fake_clock["t"] - 1000.0, 100.0)
+        self.assertEqual(len(notices), 2)
+        self.assertEqual(notices[1][0], "T2")
+        self.assertTrue(notices[1][1])
+        self.assertIn("验证环境异常", notices[1][2])
+        # T1 因环境异常作废后不应再进入宽限期被轮询
+        t2_idx = seen_tickets.index("T2")
+        self.assertNotIn("T1", seen_tickets[t2_idx:])
+
+    def test_304_poll_grace_window_accepts_previous_ticket_after_refresh(self):
+        fake_clock = {"t": 2000.0}
+
+        def fake_time():
+            return fake_clock["t"]
+
+        def fake_sleep(sec):
+            # 第 1 次 sleep 直接推进到满 280s 触发定时续期，后续每次推进 8s
+            if fake_clock["t"] < 2285.0:
+                fake_clock["t"] += 285.0
+            else:
+                fake_clock["t"] += sec
+
+        def mk_resp(payload):
+            r = MagicMock(status_code=200, text=json.dumps(payload, ensure_ascii=False))
+            r.json.return_value = payload
+            return r
+
+        create_seq = iter([
+            mk_resp({"code": 200, "msg": "success", "data": {"outRegisterNo": "OLD_1", "registerUrl": "alipays://old1"}}),
+            mk_resp({"code": 200, "msg": "success", "data": {"outRegisterNo": "NEW_2", "registerUrl": "alipays://new2"}}),
+        ])
+        old_calls = {"n": 0}
+
+        def fake_post(self_sess, url, **kwargs):
+            if "createAxdjk" in url:
+                return next(create_seq)
+            ticket = (kwargs.get("json") or {}).get("outRegisterNo")
+            if ticket is None:
+                return mk_resp({"code": 200, "msg": "304", "data": "风险操作"})
+            if ticket == "OLD_1":
+                old_calls["n"] += 1
+                if old_calls["n"] == 1:
+                    return mk_resp({"code": 500, "msg": "人脸核验失败"})
+                # 续期后用户在宽限期内完成了旧单号刷脸
+                return mk_resp({"code": 200, "msg": "success", "data": {"attendanceId": "ok-via-grace"}})
+            if ticket == "NEW_2":
+                return mk_resp({"code": 500, "msg": "人脸核验失败"})
+            return mk_resp({"code": 500, "msg": "unexpected"})
+
+        user = {"city": "杭州市", "area": "西湖区", "desc": "测试"}
+        with (
+            patch.object(save_user_info.requests.Session, "post", fake_post),
+            patch("modules.save_user_info.time.time", side_effect=fake_time),
+            patch("modules.save_user_info.time.sleep", side_effect=fake_sleep),
+            patch("modules.save_user_info.dispatch_cloud_notice", return_value=None),
+            patch("modules.save_user_info.download_alipay_qr", return_value=None),
+            patch("modules.save_user_info.popup_windows_notice"),
+            patch("modules.save_user_info.persist_out_reg"),
+            patch("modules.save_user_info.clear_out_reg"),
+            patch("modules.save_user_info.get_saved_out_reg", return_value=""),
+        ):
+            _, text, _ = save_user_info.save_user_info(
+                user, "u1", "tok", "p1", "浙江省", "测试地址", signType="END"
+            )
+
+        self.assertTrue(save_user_info.is_clock_save_success(text))
+        self.assertIn("ok-via-grace", text)
+        self.assertEqual(old_calls["n"], 2)
+
 if __name__ == "__main__":
     unittest.main()
