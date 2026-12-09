@@ -11,13 +11,13 @@ DEFAULT_STATE_FILE = os.path.join(
 )
 FALLBACK_SCHEDULE_MAP = {
     "13 3 * * *": "START",
-    "23 11 * * *": "END",
+    "23 10 * * *": "END",
 }
 SCHEDULE_SIGN_TYPE_MAP = {
     "17 1 * * *": "START",
     "13 3 * * *": "START",
-    "17 9 * * *": "END",
-    "23 11 * * *": "END",
+    "17 8 * * *": "END",
+    "23 10 * * *": "END",
 }
 SIGN_TYPE_CN = {
     "START": "上班",

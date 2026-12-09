@@ -253,7 +253,7 @@ class TestCompatAdapter(unittest.TestCase):
             self.assertTrue(is_fb)
 
             should_end, is_end_fb, _ = checkin_state.should_run_fallback(
-                "23 11 * * *", "schedule", now=now, state_file=state_path
+                "23 10 * * *", "schedule", now=now, state_file=state_path
             )
             self.assertTrue(should_end)
             self.assertTrue(is_end_fb)
@@ -281,13 +281,13 @@ class TestCompatAdapter(unittest.TestCase):
     def test_fallback_gate_always_runs_for_primary_and_manual(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             state_path = os.path.join(tmpdir, "checkin_state.json")
-            now = datetime(2026, 12, 1, 17, 17, tzinfo=checkin_state.SHANGHAI_TZ)
+            now = datetime(2026, 12, 1, 16, 17, tzinfo=checkin_state.SHANGHAI_TZ)
             checkin_state.record_checkin_result(
                 "START", ok=True, detail="成功", now=now, state_file=state_path
             )
 
             should_primary, is_fb_primary, _ = checkin_state.should_run_fallback(
-                "17 1,9 * * *", "schedule", now=now, state_file=state_path
+                "17 8 * * *", "schedule", now=now, state_file=state_path
             )
             self.assertTrue(should_primary)
             self.assertFalse(is_fb_primary)
@@ -713,8 +713,8 @@ class TestCompatAdapter(unittest.TestCase):
     def test_schedule_sign_type_locks_cron_shift(self):
         self.assertEqual(checkin_state.resolve_schedule_sign_type("17 1 * * *", "schedule"), "START")
         self.assertEqual(checkin_state.resolve_schedule_sign_type("13 3 * * *", "schedule"), "START")
-        self.assertEqual(checkin_state.resolve_schedule_sign_type("17 9 * * *", "schedule"), "END")
-        self.assertEqual(checkin_state.resolve_schedule_sign_type("23 11 * * *", "schedule"), "END")
+        self.assertEqual(checkin_state.resolve_schedule_sign_type("17 8 * * *", "schedule"), "END")
+        self.assertEqual(checkin_state.resolve_schedule_sign_type("23 10 * * *", "schedule"), "END")
         self.assertEqual(checkin_state.resolve_schedule_sign_type("17 1 * * *", "workflow_dispatch"), "")
 
     def test_send_sign_in_does_not_mutate_user_and_threading_handles_missing_keys(self):
