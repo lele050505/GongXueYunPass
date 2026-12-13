@@ -1,6 +1,30 @@
 import os
-import json
 import requests
+from modules.account_config import (
+    ConfigError,
+    format_account_label,
+    get_account_hash,
+    load_users_with_validation as _load_users_core,
+    mask_phone,
+    normalize_phone,
+    parse_bool_flag,
+    redact_sensitive_text,
+    validate_and_normalize_users,
+    validate_coordinates,
+)
+
+_LAST_LOAD_REPORT = {"valid": [], "disabled": [], "invalid": [], "warnings": [], "source": "none"}
+
+
+def get_last_invalid_users() -> list:
+    """返回最近一次配置校验中被跳过的不合法/重复账号列表（已脱敏）"""
+    return list(_LAST_LOAD_REPORT.get("invalid") or [])
+
+
+def get_last_warnings() -> list:
+    """返回最近一次配置校验产生的降级警告列表（已脱敏）"""
+    return list(_LAST_LOAD_REPORT.get("warnings") or [])
+
 
 def send_serverchan(sendkey, title, content):
     if not sendkey:
@@ -8,75 +32,39 @@ def send_serverchan(sendkey, title, content):
     url = f"https://sctapi.ftqq.com/{sendkey}.send"
     data = {
         "title": title,
-        "desp": content
+        "desp": content,
     }
     try:
         res = requests.post(url, data=data, timeout=10)
         return res.json()
     except Exception as e:
-        print(f"Server酱推送失败: {e}")
+        print(f"Server酱推送失败: {redact_sensitive_text(str(e), [sendkey])}")
         return None
 
+
 def notify_all(title, content):
-    sendkey = os.environ.get("SENDKEY")
+    sendkey = (os.environ.get("SENDKEY") or "").strip()
     if sendkey:
         send_serverchan(sendkey, title, content)
 
-def validate_coordinates(longitude, latitude):
-    if not longitude or not latitude:
-        return False
-    try:
-        lon = float(longitude)
-        lat = float(latitude)
-        return -180.0 <= lon <= 180.0 and -90.0 <= lat <= 90.0
-    except (ValueError, TypeError):
-        return False
 
-def ensure_user_env():
-    if os.path.exists('user.json'):
-        try:
-            with open('user.json', 'r', encoding='utf-8') as f:
-                d = json.load(f)
-                if d:
-                    return d if isinstance(d, list) else [d]
-        except Exception:
-            pass
+def load_users_with_validation(config_path: str = "user.json") -> dict:
+    """委托 modules.account_config 加载并校验配置，同时缓存本次校验报告供主流程汇总"""
+    global _LAST_LOAD_REPORT
+    _LAST_LOAD_REPORT = {"valid": [], "disabled": [], "invalid": [], "warnings": [], "source": "none"}
+    result = _load_users_core(
+        config_path=config_path,
+        raise_on_all_invalid=True,
+        quiet=False,
+    )
+    _LAST_LOAD_REPORT = dict(result)
+    return result
 
-    user_env = os.environ.get("USER")
-    if user_env and user_env.strip():
-        try:
-            data = json.loads(user_env)
-            if isinstance(data, list) and len(data) > 0:
-                return data
-        except Exception:
-            pass
 
-    phone = os.environ.get("PHONE")
-    if not phone or not phone.strip():
-        print("提示: 未检测到 USER 或 PHONE 环境变量配置。已跳过打卡流程以避免报错。")
-        return []
-
-    lon = os.environ.get("LONGITUDE", "")
-    lat = os.environ.get("LATITUDE", "")
-    if lon and lat and not validate_coordinates(lon, lat):
-        print(f"警告: 经纬度格式不正确 (LONGITUDE={lon}, LATITUDE={lat})")
-
-    user_config = {
-        "remark": os.environ.get("DESCRIPTION") or "Default",
-        "phone": phone.strip(),
-        "password": os.environ.get("PASSWORD", ""),
-        "province": os.environ.get("PROVINCE", ""),
-        "city": os.environ.get("CITY", ""),
-        "area": os.environ.get("AREA", ""),
-        "address": os.environ.get("ADDRESS", ""),
-        "longitude": lon,
-        "latitude": lat,
-        "randomLocation": True,
-        "enable": True,
-        "desc": os.environ.get("DESCRIPTION", ""),
-        "pushKey": os.environ.get("PUSHPLUS_TOKEN") or os.environ.get("SECRET", "")
-    }
-
-    user_list = [user_config]
-    os.environ["USER"] = json.dumps(user_list, ensure_ascii=False)
-    return user_list
+def ensure_user_env(config_path: str = "user.json") -> list:
+    """
+    兼容入口：按 USERS_JSON > USER > user.json > PHONE 加载并校验账号，返回所有有效启用账号列表。
+    当 USERS_JSON / USER 已设置但解析失败或全部账号均无效时，显式抛出 ConfigError。
+    """
+    loaded = load_users_with_validation(config_path=config_path)
+    return loaded["valid"]

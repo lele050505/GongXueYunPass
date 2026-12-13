@@ -1,8 +1,10 @@
-import json, time, requests, uuid, random, base64, struct, cv2, os, hashlib
+import json, time, requests, uuid, random, base64, struct, cv2, os, hashlib, threading
 from modules.crypto_aes import aes_encrypt, aes_decrypt, create_sign
 from modules.load_config import dprint
 import numpy as np
 from typing import Optional
+
+_SESSION_CACHE_LOCK = threading.Lock()
 
 APP_VERSION = "5.44.6"
 DART_USER_AGENT = "Dart/3.7 (dart:io)"
@@ -53,44 +55,56 @@ def _derive_cache_identity(phone, password):
 
 def load_cached_session(phone, password=""):
     cache_file = get_cache_file()
-    if os.path.exists(cache_file):
-        try:
-            with open(cache_file, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            index_key, aes_key = _derive_cache_identity(phone, password)
-            entry = data.get(index_key)
-            if isinstance(entry, dict) and entry.get("v") == 2 and entry.get("enc"):
-                decrypted = aes_decrypt(entry["enc"], key=aes_key)
-                cached = json.loads(decrypted)
-                if isinstance(cached, dict) and cached.get("token") and cached.get("userId"):
-                    return cached
-        except Exception:
-            return None
+    with _SESSION_CACHE_LOCK:
+        if os.path.exists(cache_file):
+            try:
+                with open(cache_file, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                index_key, aes_key = _derive_cache_identity(phone, password)
+                entry = data.get(index_key)
+                if isinstance(entry, dict) and entry.get("v") == 2 and entry.get("enc"):
+                    decrypted = aes_decrypt(entry["enc"], key=aes_key)
+                    cached = json.loads(decrypted)
+                    if isinstance(cached, dict) and cached.get("token") and cached.get("userId"):
+                        return cached
+            except Exception:
+                return None
     return None
 
 def save_cached_session(phone, password, user_info):
     cache_file = get_cache_file()
-    try:
-        data = {}
-        if os.path.exists(cache_file):
+    with _SESSION_CACHE_LOCK:
+        try:
+            data = {}
+            if os.path.exists(cache_file):
+                try:
+                    with open(cache_file, "r", encoding="utf-8") as f:
+                        loaded = json.load(f)
+                        if isinstance(loaded, dict):
+                            # 清理非 v2 明文旧缓存，只保留加密条目
+                            data = {
+                                k: v for k, v in loaded.items()
+                                if isinstance(v, dict) and v.get("v") == 2 and v.get("enc")
+                            }
+                except Exception:
+                    data = {}
+            index_key, aes_key = _derive_cache_identity(phone, password)
+            encrypted_payload = aes_encrypt(json.dumps(user_info, ensure_ascii=False), key=aes_key)
+            data[index_key] = {"v": 2, "enc": encrypted_payload}
+            abs_path = os.path.abspath(cache_file)
+            tmp_path = f"{abs_path}.tmp.{os.getpid()}.{threading.get_ident()}"
             try:
-                with open(cache_file, "r", encoding="utf-8") as f:
-                    loaded = json.load(f)
-                    if isinstance(loaded, dict):
-                        # 清理非 v2 明文旧缓存，只保留加密条目
-                        data = {
-                            k: v for k, v in loaded.items()
-                            if isinstance(v, dict) and v.get("v") == 2 and v.get("enc")
-                        }
-            except Exception:
-                data = {}
-        index_key, aes_key = _derive_cache_identity(phone, password)
-        encrypted_payload = aes_encrypt(json.dumps(user_info, ensure_ascii=False), key=aes_key)
-        data[index_key] = {"v": 2, "enc": encrypted_payload}
-        with open(cache_file, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        dprint(f"保存会话缓存失败: {e}")
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    json.dump(data, f, ensure_ascii=False, indent=2)
+                os.replace(tmp_path, abs_path)
+            finally:
+                if os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except Exception:
+                        pass
+        except Exception as e:
+            dprint(f"保存会话缓存失败: {e}")
 
 def check_token_alive(token, userId):
     url = "https://api.moguding.net:9000/practice/plan/v3/getPlanByStu"

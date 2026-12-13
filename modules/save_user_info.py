@@ -1,16 +1,87 @@
-import json, time, requests, os, urllib3, urllib.parse, urllib.request
+import json, time, requests, os, threading, urllib3, urllib.parse, urllib.request
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 from modules.map_headers import header_user_agent
 from modules.crypto_aes import aes_encrypt, create_sign
-from modules.checkin_state import is_token_expired_response
+from modules.checkin_state import (
+    format_account_label,
+    get_account_hash,
+    is_token_expired_response,
+    redact_sensitive_text,
+)
 
-# 全局收集 304 安全验证详情
+# 全局收集 304 安全验证详情：按账号隔离避免多账号并发相互覆盖（保留 latest_auth_info 兼容旧引用）
+_AUTH_INFO_LOCK = threading.Lock()
+latest_auth_info_by_account = {}
 latest_auth_info = {}
 # 续期后旧单号宽限并行轮询时长（秒），避免用户在临近续期边界刷完旧链接却被丢弃
 GRACE_WINDOW_SECONDS = 60
 # 触发「验证环境异常」立即换单的最小冷却间隔（秒）与最大换单次数，防止极端场景刷屏
 ENV_REFRESH_COOLDOWN_SECONDS = 20
 MAX_ENV_ERROR_REFRESHES = 6
+
+
+def _resolve_account_key(user=None, user_id="") -> str:
+    """生成稳定的脱敏账号标识键，用于隔离多账号 304 状态与单号文件"""
+    if isinstance(user, dict):
+        acc_hash = str(user.get("account_hash") or "").strip()
+        if acc_hash:
+            return acc_hash
+        phone = str(user.get("phone") or "").strip()
+        if phone:
+            return get_account_hash(phone)
+    uid = str(user_id or "").strip()
+    if uid:
+        return get_account_hash(f"uid:{uid}")
+    return "default"
+
+
+def _resolve_account_label(user=None) -> str:
+    """生成脱敏后的账号展示标签，用于 304 通知与日志归属"""
+    if isinstance(user, dict):
+        if user.get("label"):
+            return str(user["label"])
+        phone = str(user.get("phone") or "").strip()
+        remark = str(user.get("remark") or user.get("desc") or "").strip()
+        if phone or remark:
+            return format_account_label(remark or "Default", phone)
+    return "[Default/***]"
+
+
+def set_account_auth_info(account_key: str, info: dict):
+    """线程安全地按账号记录 304 核验详情，绝不覆盖其他账号"""
+    global latest_auth_info
+    key = str(account_key or "default")
+    snapshot = dict(info or {})
+    snapshot["account_hash"] = key
+    with _AUTH_INFO_LOCK:
+        latest_auth_info_by_account[key] = snapshot
+        latest_auth_info = dict(snapshot)
+
+
+def clear_account_auth_info(account_key: str):
+    """线程安全地清理指定账号的 304 核验详情"""
+    global latest_auth_info
+    key = str(account_key or "default")
+    with _AUTH_INFO_LOCK:
+        latest_auth_info_by_account.pop(key, None)
+        if latest_auth_info_by_account:
+            latest_auth_info = dict(next(reversed(latest_auth_info_by_account.values())))
+        else:
+            latest_auth_info = {}
+
+
+def get_all_auth_infos() -> list:
+    """线程安全地返回当前所有待人工核验的账号 304 信息列表"""
+    with _AUTH_INFO_LOCK:
+        return [dict(v) for v in latest_auth_info_by_account.values() if v.get("registerUrl")]
+
+
+def clear_all_auth_infos():
+    """任务开始前重置所有账号的 304 核验缓存"""
+    global latest_auth_info
+    with _AUTH_INFO_LOCK:
+        latest_auth_info_by_account.clear()
+        latest_auth_info = {}
 
 
 class _VerifiedSuccessResponse:
@@ -86,14 +157,31 @@ def is_ticket_invalid_env_response(resp_text: str) -> bool:
     text_str = str(resp_text or "")
     return any(kw in text_str for kw in keywords)
 
-def get_saved_out_reg(user=None):
-    if user and user.get("outRegisterNo"):
-        return str(user["outRegisterNo"]).strip()
-    env_no = os.getenv("OUT_REGISTER_NO", "").strip()
-    if env_no:
-        return env_no
+def _resolve_out_reg_path(user=None) -> str:
+    """按账号隔离 out_register_no 持久化文件，避免多账号并发相互覆写"""
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    txt_path = os.path.join(base_dir, "out_register_no.txt")
+    if isinstance(user, dict) and (user.get("account_hash") or user.get("phone")):
+        acc_key = _resolve_account_key(user)
+        return os.path.join(base_dir, f"out_register_no_{acc_key}.txt")
+    return os.path.join(base_dir, "out_register_no.txt")
+
+
+def get_saved_out_reg(user=None):
+    """
+    获取持久化的 outRegisterNo：
+    - 优先读取账号自身的 user['outRegisterNo']；
+    - 仅在单账户（或未传 user 的旧调用）时允许回退全局 OUT_REGISTER_NO 环境变量，
+      多账户（_total_accounts > 1）严禁读取全局单值环境变量防止串单；
+    - 其次读取按账号哈希隔离的本地单号文件。
+    """
+    if isinstance(user, dict) and user.get("outRegisterNo"):
+        return str(user["outRegisterNo"]).strip()
+    is_multi = isinstance(user, dict) and int(user.get("_total_accounts") or 1) > 1
+    if not is_multi:
+        env_no = os.getenv("OUT_REGISTER_NO", "").strip()
+        if env_no:
+            return env_no
+    txt_path = _resolve_out_reg_path(user)
     if os.path.exists(txt_path):
         try:
             with open(txt_path, "r", encoding="utf-8") as f:
@@ -104,11 +192,11 @@ def get_saved_out_reg(user=None):
             pass
     return ""
 
-def persist_out_reg(out_no):
+
+def persist_out_reg(out_no, user=None):
     if not out_no:
         return
-    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    txt_path = os.path.join(base_dir, "out_register_no.txt")
+    txt_path = _resolve_out_reg_path(user)
     try:
         with open(txt_path, "w", encoding="utf-8") as f:
             f.write(out_no)
@@ -116,22 +204,23 @@ def persist_out_reg(out_no):
         pass
 
 
-def clear_out_reg():
+def clear_out_reg(user=None):
     """清理已过期或已使用完毕的持久化验证单号，避免下次打卡携带毒丸单号"""
-    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    txt_path = os.path.join(base_dir, "out_register_no.txt")
+    txt_path = _resolve_out_reg_path(user)
     if os.path.exists(txt_path):
         try:
             os.remove(txt_path)
         except Exception:
             pass
 
-def download_alipay_qr(reg_url):
+
+def download_alipay_qr(reg_url, account_key=""):
     try:
         encoded = urllib.parse.quote(reg_url)
         api_url = f"https://api.qrserver.com/v1/create-qr-code/?size=300x300&data={encoded}"
         base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        local_qr = os.path.join(base_dir, "alipay_qr.png")
+        fname = f"alipay_qr_{account_key}.png" if account_key else "alipay_qr.png"
+        local_qr = os.path.join(base_dir, fname)
         urllib.request.urlretrieve(api_url, local_qr)
         return local_qr
     except Exception as e:
@@ -154,17 +243,26 @@ def popup_windows_notice(title, message, timeout_sec=12):
     except Exception:
         pass
 
-def dispatch_cloud_notice(out_no, reg_url, sign_type="打卡", is_refresh=False, refresh_reason=""):
+def dispatch_cloud_notice(
+    out_no,
+    reg_url,
+    sign_type="打卡",
+    is_refresh=False,
+    refresh_reason="",
+    account_label="",
+    push_key_override=None,
+):
     """
-    云端/本地多渠道即时推送实名核验链接：
+    云端/本地多渠道即时推送实名核验链接（明确标明脱敏账号归属，避免多账号混淆）：
     1. GitHub Issue 自动触发邮件和手机 App 推送 (无需额外密码)
-    2. PushPlus 微信公众号推送
+    2. PushPlus 微信公众号推送（优先使用该账号专属 pushKey）
     3. Server酱推送
-    4. SMTP 邮件直发 (如有 SMTP_PASSWORD)
     """
     issue_id = None
     gh_token = os.getenv("GITHUB_TOKEN")
     gh_repo = os.getenv("GITHUB_REPOSITORY")
+    safe_label = redact_sensitive_text(account_label or "").strip()
+    label_prefix = f"{safe_label} " if safe_label else ""
 
     # 1. 尝试通过 GitHub Issue 触发官方邮件推送
     if gh_token and gh_repo:
@@ -174,15 +272,17 @@ def dispatch_cloud_notice(out_no, reg_url, sign_type="打卡", is_refresh=False,
                 "Accept": "application/vnd.github.v3+json",
                 "User-Agent": "GongXueYun-Notifier"
             }
-            issue_title = f"【工学云{sign_type}】请在手机上点击链接完成人脸安全验证"
+            issue_title = f"【工学云{sign_type}】{label_prefix}请在手机上点击链接完成人脸安全验证"
             if is_refresh:
-                issue_title = f"【工学云{sign_type}】验证已自动续期，请用最新链接完成人脸核验"
+                issue_title = f"【工学云{sign_type}】{label_prefix}验证已自动续期，请用最新链接完成人脸核验"
             reason_md = f"\n> ⚠️ **刷新原因**：{refresh_reason}\n" if refresh_reason else ""
+            acct_md = f"- **触发账号**: `{safe_label}`\n" if safe_label else ""
             issue_body = (
                 f"## 📱 工学云打卡安全验证提醒\n\n"
                 f"GitHub Actions 云端正在执行工学云 **{sign_type}** 任务。\n"
                 f"因工学云风控检测到云服务器访问，需进行一次手机实名/人脸核验：\n"
                 f"{reason_md}\n"
+                f"{acct_md}"
                 f"- **最新验证单号**: `{out_no}`\n"
                 f"- **👉 支付宝核验直跳链接**:\n```text\n{reg_url}\n```\n\n"
                 f"> ⏱️ **云端后台已开启长效自动续期（总计最长等待 30 分钟）**\n"
@@ -197,14 +297,17 @@ def dispatch_cloud_notice(out_no, reg_url, sign_type="打卡", is_refresh=False,
             )
             if r.status_code == 201:
                 issue_id = r.json().get("number")
-                print(f"[CLOUD_NOTICE] GitHub Issue #{issue_id} 创建成功，已自动发送邮件/移动端通知！", flush=True)
+                print(f"[CLOUD_NOTICE] {label_prefix}GitHub Issue #{issue_id} 创建成功，已自动发送邮件/移动端通知！", flush=True)
             else:
-                print(f"[CLOUD_NOTICE_WARN] 创建 GitHub Issue 响应码 {r.status_code}: {r.text}", flush=True)
+                print(f"[CLOUD_NOTICE_WARN] {label_prefix}创建 GitHub Issue 响应码 {r.status_code}", flush=True)
         except Exception as e:
-            print(f"[CLOUD_NOTICE_ERROR] GitHub Issue 创建异常: {e}", flush=True)
+            print(f"[CLOUD_NOTICE_ERROR] {label_prefix}GitHub Issue 创建异常: {redact_sensitive_text(str(e), [gh_token])}", flush=True)
 
-    # 2. 尝试 PushPlus 微信推送
-    push_key = os.getenv("PUSHPLUS_TOKEN") or os.getenv("SECRET") or ""
+    # 2. 尝试 PushPlus 微信推送：push_key_override=None 时才回退全局默认；显式 "" 表示该账号关闭 PushPlus 推送
+    if push_key_override is None:
+        push_key = (os.getenv("PUSHPLUS_TOKEN") or os.getenv("SECRET") or "").strip()
+    else:
+        push_key = str(push_key_override).strip()
     if push_key:
         try:
             pp_url = "https://www.pushplus.plus/send"
@@ -227,6 +330,7 @@ def dispatch_cloud_notice(out_no, reg_url, sign_type="打卡", is_refresh=False,
                     f"</div>"
                 )
             refresh_badge = "（已自动续期最新链接）" if is_refresh else ""
+            acct_html = f"<p style='font-size:13px;color:#1677ff;font-weight:600;margin:6px 0;'>触发账号：{safe_label}</p>" if safe_label else ""
             reason_html = ""
             if refresh_reason:
                 reason_html = (
@@ -236,6 +340,7 @@ def dispatch_cloud_notice(out_no, reg_url, sign_type="打卡", is_refresh=False,
                 )
             content_html = (
                 f"<h3>工学云{sign_type}安全核验提醒{refresh_badge}</h3>"
+                f"{acct_html}"
                 f"{reason_html}"
                 f"<p style='color:#666;'>检测到需要支付宝人脸/实名验证，云端后台已开启 <b>自动续期轮询</b>（最长等待 30 分钟，建议收到后 <b>30 秒内</b>完成刷脸）：</p>"
                 f"<div style='background:#f0f5ff;border:1px solid #adc6ff;border-radius:10px;padding:14px;margin:12px 0;text-align:center;'>"
@@ -246,26 +351,27 @@ def dispatch_cloud_notice(out_no, reg_url, sign_type="打卡", is_refresh=False,
             )
             r = requests.post(pp_url, json={
                 "token": push_key,
-                "title": f"工学云{sign_type}安全验证{refresh_badge}",
+                "title": f"工学云{sign_type}安全验证{label_prefix}{refresh_badge}".strip(),
                 "content": content_html,
                 "template": "html"
             }, timeout=10)
-            print(f"[CLOUD_NOTICE] PushPlus 微信通知发送结果: {r.text}", flush=True)
+            print(f"[CLOUD_NOTICE] {label_prefix}PushPlus 微信通知发送结果: status={r.status_code}", flush=True)
         except Exception as e:
-            print(f"[CLOUD_NOTICE_WARN] PushPlus 推送失败: {e}", flush=True)
+            print(f"[CLOUD_NOTICE_WARN] {label_prefix}PushPlus 推送失败: {redact_sensitive_text(str(e), [push_key])}", flush=True)
 
     # 3. 尝试 Server酱 推送
-    send_key = os.getenv("SENDKEY")
+    send_key = (os.getenv("SENDKEY") or "").strip()
     if send_key and send_key != push_key:
         try:
             s_url = f"https://sctapi.ftqq.com/{send_key}.send"
+            acct_line = f"触发账号: {safe_label}\n\n" if safe_label else ""
             requests.post(s_url, data={
-                "title": f"工学云{sign_type}需要安全验证",
-                "desp": f"请点击完成验证: [前往支付宝]({reg_url})\n\n单号: {out_no}"
+                "title": f"工学云{sign_type}需要安全验证 {safe_label}".strip(),
+                "desp": f"{acct_line}请点击完成验证: [前往支付宝]({reg_url})\n\n单号: {out_no}"
             }, timeout=10)
-            print("[CLOUD_NOTICE] Server酱通知已发送", flush=True)
-        except Exception:
-            pass
+            print(f"[CLOUD_NOTICE] {label_prefix}Server酱通知已发送", flush=True)
+        except Exception as e:
+            print(f"[CLOUD_NOTICE_WARN] {label_prefix}Server酱推送失败: {redact_sensitive_text(str(e), [send_key])}", flush=True)
 
     return issue_id
 
@@ -284,7 +390,14 @@ def save_user_info(
     verify_exists_fn=None,
     refresh_auth_fn=None,
 ):
-    global latest_auth_info
+    account_key = _resolve_account_key(user, user_id=userId)
+    account_label = _resolve_account_label(user)
+    if isinstance(user, dict) and "pushKey" in user:
+        raw_pk = user.get("pushKey")
+        account_push_key = str(raw_pk).strip() if raw_pk is not None else ""
+    else:
+        account_push_key = None
+
     url = "https://api.moguding.net:9000/attendence/clock/v6/save"
     text = device + signType + planId + str(userId) + address
     headers = {
@@ -371,9 +484,10 @@ def save_user_info(
         res = _post_clock_once()
 
     res_text = res.text
-    print(f"[CLOCK_API_FIRST] status={res.status_code} body={res.text}", flush=True)
+    print(f"[CLOCK_API_FIRST] {account_label} status={res.status_code} body={res.text}", flush=True)
     if is_clock_save_success(res.text):
-        clear_out_reg()
+        clear_out_reg(user=user)
+        clear_account_auth_info(account_key)
 
     if is_304_risk_response(res.text):
         h2 = headers.copy()
@@ -415,15 +529,21 @@ def save_user_info(
         try:
             out_no, reg_url = fetch_new_alipay_ticket()
             if out_no and reg_url:
-                latest_auth_info = {
-                    "outRegisterNo": out_no,
-                    "registerUrl": reg_url
-                }
-                persist_out_reg(out_no)
-                local_qr = download_alipay_qr(reg_url)
-                print(f"\n[ALIPAY_AUTH_NOTICE] >>> 请在手机支付宝打开以下链接完成实名安全验证 <<<", flush=True)
-                print(f"[ALIPAY_AUTH_NOTICE] 验证单号: {out_no}", flush=True)
-                print(f"[ALIPAY_AUTH_NOTICE] 验证链接: {reg_url}\n", flush=True)
+                display_type = "上班" if signType == "START" else "下班"
+                set_account_auth_info(
+                    account_key,
+                    {
+                        "account_label": account_label,
+                        "signType": signType,
+                        "outRegisterNo": out_no,
+                        "registerUrl": reg_url,
+                    },
+                )
+                persist_out_reg(out_no, user=user)
+                local_qr = download_alipay_qr(reg_url, account_key=account_key)
+                print(f"\n[ALIPAY_AUTH_NOTICE] {account_label} >>> 请在手机支付宝打开以下链接完成实名安全验证 <<<", flush=True)
+                print(f"[ALIPAY_AUTH_NOTICE] {account_label} 验证单号: {out_no}", flush=True)
+                print(f"[ALIPAY_AUTH_NOTICE] {account_label} 验证链接: {reg_url}\n", flush=True)
 
                 # 1. 本地 Windows 弹窗与展示二维码
                 if os.name == "nt" and not os.getenv("GITHUB_ACTIONS"):
@@ -433,18 +553,25 @@ def save_user_info(
                         except Exception:
                             pass
                     popup_windows_notice(
-                        "工学云打卡 - 需支付宝扫码验证",
-                        "检测到当前打卡需要一次支付宝实名验证！\\n\\n已为您自动打开二维码图片，请用【手机支付宝】扫一扫完成验证。\\n验证完成后程序将在数秒内【自动完成打卡】，无需手动操作！",
+                        f"工学云打卡 {account_label} - 需支付宝扫码验证",
+                        f"检测到账号 {account_label} 当前打卡需要一次支付宝实名验证！\\n\\n已为您自动打开二维码图片，请用【手机支付宝】扫一扫完成验证。\\n验证完成后程序将在数秒内【自动完成打卡】，无需手动操作！",
                         timeout_sec=25
                     )
 
                 # 2. 触发云端通知 (GitHub Issue 邮件 / PushPlus 微信 / Server酱)
-                display_type = "上班" if signType == "START" else "下班"
-                issue_id = dispatch_cloud_notice(out_no, reg_url, sign_type=display_type, is_refresh=False)
+                issue_id = dispatch_cloud_notice(
+                    out_no,
+                    reg_url,
+                    sign_type=display_type,
+                    is_refresh=False,
+                    refresh_reason="",
+                    account_label=account_label,
+                    push_key_override=account_push_key,
+                )
                 active_issue_ids = [issue_id] if issue_id else []
 
                 # 3. 统一轮询等待用户在手机端完成验证 (最长等待 30 分钟，遇单号过期/环境异常自动续期，续期后保留旧单号 60 秒宽限期)
-                print("[ALIPAY_AUTO_POLL] 正在等待手机支付宝完成验证 (长效自动续期，最长等待 30 分钟，每 8 秒自动检测一次)...", flush=True)
+                print(f"[ALIPAY_AUTO_POLL] {account_label} 正在等待手机支付宝完成验证 (长效自动续期，最长等待 30 分钟，每 8 秒自动检测一次)...", flush=True)
                 verified_success = False
                 current_ticket_start = time.time()
                 overall_start = time.time()
@@ -495,12 +622,12 @@ def save_user_info(
                         if poll_ok:
                             res = res_poll
                             res_text = res_poll.text
-                            latest_auth_info = {}
+                            clear_account_auth_info(account_key)
                             verified_success = True
-                            clear_out_reg()
+                            clear_out_reg(user=user)
                             popup_windows_notice(
-                                "工学云自动打卡成功",
-                                f"已检测到支付宝验证通过，工学云打卡已自动完成！\\n响应: {res_text}",
+                                f"工学云自动打卡成功 {account_label}",
+                                f"已检测到账号 {account_label} 支付宝验证通过，工学云打卡已自动完成！\\n响应: {res_text}",
                                 timeout_sec=15
                             )
                             break
@@ -515,17 +642,17 @@ def save_user_info(
                                 if is_clock_save_success(res_grace.text):
                                     elapsed_total = int(time.time() - overall_start)
                                     print(
-                                        f"[ALIPAY_AUTO_POLL #{attempt} / {elapsed_total}s] 通过宽限期旧单号({grace_out_no})检测到验证通过！body={res_grace.text}",
+                                        f"[ALIPAY_AUTO_POLL #{attempt} / {elapsed_total}s] {account_label} 通过宽限期旧单号({grace_out_no})检测到验证通过！body={res_grace.text}",
                                         flush=True,
                                     )
                                     res = res_grace
                                     res_text = res_grace.text
-                                    latest_auth_info = {}
+                                    clear_account_auth_info(account_key)
                                     verified_success = True
-                                    clear_out_reg()
+                                    clear_out_reg(user=user)
                                     popup_windows_notice(
-                                        "工学云自动打卡成功",
-                                        f"已检测到支付宝验证通过，工学云打卡已自动完成！\\n响应: {res_text}",
+                                        f"工学云自动打卡成功 {account_label}",
+                                        f"已检测到账号 {account_label} 支付宝验证通过，工学云打卡已自动完成！\\n响应: {res_text}",
                                         timeout_sec=15
                                     )
                                     break
@@ -588,13 +715,18 @@ def save_user_info(
                             reg_url = new_reg_url
                             current_ticket_start = time.time()
                             last_poll_body = ""
-                            latest_auth_info = {
-                                "outRegisterNo": out_no,
-                                "registerUrl": reg_url
-                            }
-                            persist_out_reg(out_no)
-                            print(f"[ALIPAY_AUTO_REFRESH] >>> 单号自动续期成功！最新单号: {out_no} <<<", flush=True)
-                            print(f"[ALIPAY_AUTO_REFRESH] 最新验证链接: {reg_url}", flush=True)
+                            set_account_auth_info(
+                                account_key,
+                                {
+                                    "account_label": account_label,
+                                    "signType": signType,
+                                    "outRegisterNo": out_no,
+                                    "registerUrl": reg_url,
+                                },
+                            )
+                            persist_out_reg(out_no, user=user)
+                            print(f"[ALIPAY_AUTO_REFRESH] {account_label} >>> 单号自动续期成功！最新单号: {out_no} <<<", flush=True)
+                            print(f"[ALIPAY_AUTO_REFRESH] {account_label} 最新验证链接: {reg_url}", flush=True)
 
                             # 重新推送最新通知，并自动关闭刚过期的上一条 Issue，避免点错旧链接
                             new_issue_id = dispatch_cloud_notice(
@@ -603,6 +735,8 @@ def save_user_info(
                                 sign_type=display_type,
                                 is_refresh=True,
                                 refresh_reason=refresh_reason,
+                                account_label=account_label,
+                                push_key_override=account_push_key,
                             )
                             if new_issue_id:
                                 gh_token_tmp = os.getenv("GITHUB_TOKEN")
@@ -640,7 +774,7 @@ def save_user_info(
                             print(f"[ALIPAY_AUTO_REFRESH_WARN] 申请新单号失败，将在下个周期重试", flush=True)
 
                 if not verified_success:
-                    clear_out_reg()
+                    clear_out_reg(user=user)
                 # 4. 若通过 GitHub Issue 发起通知，打卡完成后自动更新并关闭相关的 Issue
                 gh_token = os.getenv("GITHUB_TOKEN")
                 gh_repo = os.getenv("GITHUB_REPOSITORY")

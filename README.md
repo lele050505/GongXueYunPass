@@ -10,7 +10,11 @@
 
 ## 🌟 核心功能特性
 
-- **⚡ 完整支持最新官方接口**：适配工学云/蘑菇钉 `v6.0` 协议，支持滑动拼图验证码识别、AES 加密鉴权、固定设备指纹及**跨次 AES 加密会话凭证缓存**（支持 12 小时软 TTL 主动续签与遇 `401 token失效` 自动熔断重登重试）。
+- **⚡ 完整支持最新官方接口**：适配工学云/蘑菇钉 `v6.0` 协议，支持滑动拼图验证码识别、AES 加密鉴权、固定设备指纹及**跨次 AES 加密会话凭证缓存**（支持 12 小时软 TTL 主动续签、多线程原子写锁与遇 `401 token失效` 自动熔断重登重试）。
+- **👥 多账户并发隔离与精准兜底**：
+  - 支持通过 `USERS_JSON`（推荐，最高优先级）、`USER` 或旧版单账户 `PHONE` Secrets 配置；逐账号校验必填字段、坐标与重复手机号（保留首次配置、跳过重复项并告警），单账号配置坏或运行异常不拖垮其余账号；
+  - 打卡状态按脱敏账号哈希独立落盘（`v2` 结构，兼容读取旧 `v1`），主打卡部分成功时，二次兜底仅补打未成功账号，已成功账号绝不重复打卡、不重复推送、不重复提交周月报；
+  - 内置并发线程数封顶（`MAX_WORKERS`，默认 `3`）、账号间随机错峰启动、304 人脸核验按账号独立归属（多账号互不覆盖）与 PushPlus 按 `pushKey` 分组汇总；日志/推送/状态文件全链路手机号脱敏（`138****8000`）。
 - **⏰ 智能定时与灵活策略**：
   - **上班打卡**：`09:17`（北京时间）主打卡 + `11:13` 二次兜底（前置检测当天上班未成功才启动，已成功则安装前秒跳过）。
   - **下班打卡**：`16:17`（北京时间）主打卡 + `18:23` 二次兜底（前置检测当天下班未成功才启动，已成功则安装前秒跳过；提前 1 小时以抵消 GitHub Actions 排队延迟）。
@@ -43,7 +47,9 @@
 
 | Secret 键名 | 是否必填 | 说明 | 示例 |
 | :--- | :--- | :--- | :--- |
-| `PHONE` | **必填** | 工学云登录账号（手机号） | `13800138000` |
+| `USERS_JSON` | **多账户推荐** | 多账户 JSON 数组配置（最高优先级，字段同 `user.json.example`；配置后无需单账户字段） | 见下方多账户示例 |
+| `USER` | 选填 | 次优先级 JSON 配置（兼容单对象 `{...}` 或数组 `[{...}]`） | `[{"phone":"13800138001",...}]` |
+| `PHONE` | 单账户必填 | 旧版单账户工学云登录手机号（未配 `USERS_JSON`/`USER` 时生效） | `13800138000` |
 | `PASSWORD` | **必填** | 工学云登录密码 | `your_password` |
 | `PROVINCE` | **必填** | 打卡所在省份 | `浙江省` |
 | `CITY` | **必填** | 打卡所在城市 | `杭州市` |
@@ -67,6 +73,56 @@
 | `SESSION_CACHE_TTL` | 选填 | 会话缓存安全复用时长（秒，默认 `43200` 即 12 小时） | `43200` |
 | `PAGES_JUMP_BASE_URL` | 选填 | 自定义支付宝跳转中转页 URL（默认自动按当前仓库拼接 GitHub Pages 地址） | `https://yourname.github.io/GongXueYunPass/jump.html` |
 | `GEMINI_API_KEY` | 选填 | Google Gemini API Key（用于 AI 个性化撰写周月报，未配走内置模板库） | `AIza...` |
+| `MAX_WORKERS` | 选填（推荐配在 `Variables`） | 多账户打卡并发线程数上限（默认 `3`，上限钳制为 `10`；优先读 `vars`，兼容 `secrets`） | `3` |
+| `ACCOUNT_STAGGER_MIN` | 选填（推荐配在 `Variables`） | 多账户启动错峰最小间隔秒数（默认 `3`；优先读 `vars`，兼容 `secrets`） | `3` |
+| `ACCOUNT_STAGGER_MAX` | 选填（推荐配在 `Variables`） | 多账户启动错峰最大间隔秒数（默认 `8`，上限钳制 `60`，设为 `0` 可关闭；优先读 `vars`，兼容 `secrets`） | `8` |
+| `REPORT_ENABLED` | 选填（推荐配在 `Variables`） | 单账户模式周月报总开关（默认 `true`，优先读 `vars`，兼容 `secrets`；多账户请在每个账号内设置 `reportEnabled`） | `true` |
+
+#### 多账户配置示例（`USERS_JSON` Secret，全部为假数据示例）
+在仓库 **Settings -> Secrets and variables -> Actions** 中新增 `USERS_JSON`，填入如下 JSON 数组（也可参考 [user.json.example](user.json.example)）：
+
+```json
+[
+  {
+    "remark": "同学A",
+    "phone": "13800138001",
+    "password": "example_password_a",
+    "province": "浙江省",
+    "city": "杭州市",
+    "area": "西湖区",
+    "address": "浙江省 · 杭州市 · 西湖区XX科技园",
+    "longitude": "120.155070",
+    "latitude": "30.274085",
+    "randomLocation": true,
+    "enable": true,
+    "reportEnabled": true,
+    "desc": "日常实习打卡",
+    "pushKey": "example_pushplus_token_a"
+  },
+  {
+    "remark": "同学B",
+    "phone": "13900139002",
+    "password": "example_password_b",
+    "province": "江苏省",
+    "city": "南京市",
+    "area": "鼓楼区",
+    "address": "江苏省 · 南京市 · 鼓楼区XX软件园",
+    "longitude": "118.769000",
+    "latitude": "32.066000",
+    "randomLocation": true,
+    "enable": true,
+    "reportEnabled": false,
+    "desc": "日常实习打卡",
+    "pushKey": "example_pushplus_token_b"
+  }
+]
+```
+
+> **🔄 从旧版单账户平滑迁移至多账户**：
+> 1. **零改动向后兼容**：现有单账户用户如果不新增 `USERS_JSON` / `USER`，原有的 `PHONE` / `PASSWORD` / `PROVINCE` 等 Secrets 可原封不动继续稳定运行；legacy 单账户模式仅强制校验 `PHONE`/`PASSWORD`/经纬度，若 `PROVINCE`/`ADDRESS` 缺失仅输出告警并展示在汇总通知的「配置警告」中后继续执行（`USERS_JSON` 多账户模式则严格校验所有必填项）；
+> 2. **平滑升级步骤**：将原单账户信息作为数组第 1 项、新增账号作为第 2..N 项写入 `USERS_JSON` Secret 即可生效（优先级：`USERS_JSON` > `USER` > `PHONE`）；手机号会自动归一化（去除空格/连字符与 `+86`/`86` 前缀，并校验为合法 11 位大陆手机号，归一化后去重）；
+> 3. **防误掩盖保护**：配置校验在节假日判断与随机延迟之前执行；一旦设置了 `USERS_JSON` 或 `USER`，若 JSON 语法有误会立即明确报错并通知告警，**绝不静默退回单账户**；
+> 4. **可按账号独立控制**：每个账号可单独设置 `enable`（启停，空串/省略默认 `true`）、`reportEnabled`（是否提交周月报，空串/省略默认 `true`）、`pushKey`（独立微信接收人：**省略该字段**时继承全局 `PUSHPLUS_TOKEN`，**显式设为 `""`** 表示该账号关闭 PushPlus 推送，不继承全局默认）以及 `planId`（多实习计划显式指定）；非敏感调优参数（`MAX_WORKERS`、`ACCOUNT_STAGGER_MIN/MAX`、`REPORT_ENABLED`）**优先读取 Repository Variables（`vars`）**，兼容旧 `Secrets`，超上限或非法值会输出 `[CONFIG_WARN]` 并钳制/回退默认值。
 
 > **⚠️ 关于代理的说明**：工学云接口运行在 `https://api.moguding.net:9000`（非标准 9000 端口），且部分云厂商公网 IP 段可能被目标风控屏蔽或拦截；建议优先使用支持账密验证的国内住宅/家宽代理（`PROXY_API_URL`），或通过带固定公网 IP 的中转节点配合 [deploy/ecs_proxy_template.py](deploy/ecs_proxy_template.py) 转发白名单家宽 IP。
 

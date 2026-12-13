@@ -57,6 +57,10 @@ jobs:
         env:
           GITHUB_EVENT_NAME: ${{ github.event_name }}
           GITHUB_EVENT_SCHEDULE: ${{ github.event.schedule }}
+          # 仅用于纯标准库门禁计算脱敏账号哈希与待补名单，脚本绝不打印明文凭据
+          USERS_JSON: ${{ secrets.USERS_JSON }}
+          USER: ${{ secrets.USER }}
+          PHONE: ${{ secrets.PHONE }}
         run: python3 -m modules.checkin_state check
 
       - name: Set up Python 3.10
@@ -77,8 +81,17 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           IS_FALLBACK_RUN: ${{ steps.fallback_gate.outputs.is_fallback }}
+          PENDING_ACCOUNTS: ${{ steps.fallback_gate.outputs.pending_accounts }}
           SIGN_TYPE: ${{ inputs.sign_type || steps.fallback_gate.outputs.sign_type }}
           FORCE_CHECKIN: ${{ inputs.force_checkin }}
+          # 多账户配置（优先级：USERS_JSON > USER > 下方 legacy 单账户 PHONE/...）
+          USERS_JSON: ${{ secrets.USERS_JSON }}
+          USER: ${{ secrets.USER }}
+          # 调度与开关类非敏感参数：优先读取 Repository Variables (vars)，兼容旧 secrets
+          MAX_WORKERS: ${{ vars.MAX_WORKERS || secrets.MAX_WORKERS }}
+          ACCOUNT_STAGGER_MIN: ${{ vars.ACCOUNT_STAGGER_MIN || secrets.ACCOUNT_STAGGER_MIN }}
+          ACCOUNT_STAGGER_MAX: ${{ vars.ACCOUNT_STAGGER_MAX || secrets.ACCOUNT_STAGGER_MAX }}
+          REPORT_ENABLED: ${{ vars.REPORT_ENABLED || secrets.REPORT_ENABLED }}
           PHONE: ${{ secrets.PHONE }}
           PASSWORD: ${{ secrets.PASSWORD }}
           PROVINCE: ${{ secrets.PROVINCE }}

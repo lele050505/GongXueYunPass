@@ -228,103 +228,371 @@ def send_email(subject, content, recipient=None):
 def submit_reports(users):
     """
     智能周报与月报自动管理：
-    遍历所有启用用户，自动检查历史周报与月报，无缝延续已有序号，对漏交的周报进行智能补齐提交
+    遍历所有启用且开启 reportEnabled（默认 true）的用户，自动检查历史周报与月报，
+    无缝延续已有序号，对漏交的周报进行智能补齐提交；单账号异常不影响其他账号。
     """
+    from modules.checkin_state import (
+        TokenExpiredError,
+        format_account_label,
+        get_account_hash,
+        parse_bool_flag,
+        redact_sensitive_text,
+    )
+
     enabled_users = [u for u in (users or []) if u.get("enable", True)]
     if not enabled_users:
         return {"status": "skipped", "message": "No enabled user found"}
 
     from modules.get_login_token import get_token
     from modules.report_manager import auto_manage_reports
-    from modules.checkin_state import TokenExpiredError
 
     all_results = []
     for idx, user in enumerate(enabled_users):
-        label = user.get("remark") or f"User#{idx + 1}"
+        phone = str(user.get("phone") or "").strip()
+        remark = str(user.get("remark") or user.get("desc") or "").strip() or f"User#{idx + 1}"
+        label = user.get("label") or format_account_label(remark, phone)
+        acc_hash = str(user.get("account_hash") or "").strip() or get_account_hash(phone)
+        sensitive_vals = [user.get("password"), user.get("pushKey")]
+
+        report_enabled = parse_bool_flag(user.get("reportEnabled", True), default=True)
+        if report_enabled is False:
+            print(f"[REPORT_SUBMIT] {label} 已关闭周月报自动提交 (reportEnabled=false)，跳过", flush=True)
+            all_results.append(
+                {
+                    "user": label,
+                    "account_hash": acc_hash,
+                    "status": "skipped",
+                    "message": "已关闭周月报(reportEnabled=false)",
+                }
+            )
+            continue
+
         try:
             userInfo = get_token(user)
             if userInfo and userInfo.get("token") and userInfo.get("userId"):
+                sensitive_vals.append(userInfo.get("token"))
                 try:
                     res = auto_manage_reports(user, userInfo["token"], userInfo["userId"])
                 except TokenExpiredError as tok_err:
                     print(
-                        f"[REPORT_SUBMIT] [{label}] 检测到 token 失效 ({tok_err})，正在强制刷新登录凭证并重试周月报管理...",
+                        f"[REPORT_SUBMIT] {label} 检测到 token 失效 ({tok_err})，正在强制刷新登录凭证并重试周月报管理...",
                         flush=True,
                     )
                     userInfo = get_token(user, force_refresh=True)
                     if userInfo and userInfo.get("token") and userInfo.get("userId"):
+                        sensitive_vals.append(userInfo.get("token"))
                         res = auto_manage_reports(user, userInfo["token"], userInfo["userId"])
                     else:
                         res = {"status": "error", "message": "刷新登录凭证未返回有效 token/userId"}
-                all_results.append({"user": label, **res})
+                all_results.append({"user": label, "account_hash": acc_hash, **res})
             else:
-                all_results.append({"user": label, "status": "error", "message": "登录未返回有效 token/userId，跳过周月报提交"})
+                all_results.append(
+                    {
+                        "user": label,
+                        "account_hash": acc_hash,
+                        "status": "error",
+                        "message": "登录未返回有效 token/userId，跳过周月报提交",
+                    }
+                )
         except Exception as e:
-            print(f"[REPORT_SUBMIT_WARN] [{label}] 自动提交报告流程异常: {e}")
-            all_results.append({"user": label, "status": "error", "message": f"自动提交报告异常: {e}"})
+            safe_err = redact_sensitive_text(str(e), sensitive_vals)
+            print(f"[REPORT_SUBMIT_WARN] {label} 自动提交报告流程异常: {safe_err}", flush=True)
+            all_results.append(
+                {
+                    "user": label,
+                    "account_hash": acc_hash,
+                    "status": "error",
+                    "message": f"自动提交报告异常: {safe_err}",
+                }
+            )
 
     if len(all_results) == 1:
         single = dict(all_results[0])
-        single.pop("user", None)
-        print(f"[CLOCK_API_RAW] Report submission result: {json.dumps(single, ensure_ascii=False)}")
+        single.pop("account_hash", None)
+        print(f"[CLOCK_API_RAW] Report submission result: {redact_sensitive_text(json.dumps(single, ensure_ascii=False))}")
         return single
 
     has_error = any(item.get("status") == "error" for item in all_results)
+    has_partial = any(item.get("status") == "partial_success" for item in all_results)
     has_success = any(item.get("status") == "success" for item in all_results)
-    overall_status = "partial_success" if (has_error and has_success) else ("error" if has_error else "success")
+    all_skipped = all(item.get("status") == "skipped" for item in all_results)
+
+    if all_skipped:
+        overall_status = "skipped"
+    elif has_partial or (has_error and has_success):
+        overall_status = "partial_success"
+    elif has_error:
+        overall_status = "error"
+    else:
+        overall_status = "success"
     summary = {"status": overall_status, "details": all_results}
-    print(f"[CLOCK_API_RAW] Report submission result: {json.dumps(summary, ensure_ascii=False)}")
+    print(f"[CLOCK_API_RAW] Report submission result: {redact_sensitive_text(json.dumps(summary, ensure_ascii=False))}")
     return summary
 
-def _persist_checkin_state_and_check_skip(users) -> bool:
-    """持久化本次打卡完成状态；若是兜底任务且服务端复核今日已全打过卡，返回 True 以便静默跳过后续流程"""
-    enabled_users = [u for u in (users or []) if u.get("enable", True)]
-    enabled_count = len(enabled_users)
-    try:
-        from modules.checkin_state import SHANGHAI_TZ, record_checkin_result
-        from modules.send_sign_in import global_sign_outcomes
-        from datetime import datetime
 
-        outcomes = list(global_sign_outcomes)
-        sign_type_env = os.environ.get("SIGN_TYPE", "").strip().upper()
-        if outcomes and outcomes[0].get("sign_type") in ("START", "END"):
-            sign_type = outcomes[0]["sign_type"]
-        elif sign_type_env in ("START", "END"):
-            sign_type = sign_type_env
+def _resolve_current_sign_type() -> str:
+    """解析本次运行的班次（START / END）"""
+    from datetime import datetime
+    from modules.checkin_state import SHANGHAI_TZ
+
+    sign_type_env = os.environ.get("SIGN_TYPE", "").strip().upper()
+    if sign_type_env in ("START", "END"):
+        return sign_type_env
+    return "START" if datetime.now(SHANGHAI_TZ).hour < 16 else "END"
+
+
+def _filter_fallback_target_users(enabled_users: list, sign_type: str, force_checkin: bool) -> tuple[list, list]:
+    """
+    兜底模式只保留尚未成功的账号，已成功账号直接跳过（不重打、不重推、不重跑周月报）。
+    返回 (target_users, skipped_completed_users)
+    """
+    is_fallback = os.environ.get("IS_FALLBACK_RUN", "").strip().lower() in ("1", "true", "yes")
+    if not is_fallback or force_checkin or not enabled_users:
+        return list(enabled_users), []
+
+    from datetime import datetime
+    from modules.checkin_state import (
+        SHANGHAI_TZ,
+        get_account_hash,
+        get_pending_account_hashes,
+        load_checkin_state,
+    )
+
+    all_hashes = [
+        str(u.get("account_hash") or "").strip() or get_account_hash(str(u.get("phone") or "").strip())
+        for u in enabled_users
+    ]
+    today_key = datetime.now(SHANGHAI_TZ).strftime("%Y-%m-%d")
+    state = load_checkin_state()
+    state_pending_set = set(get_pending_account_hashes(state, today_key, sign_type, all_hashes))
+
+    pending_env = (os.environ.get("PENDING_ACCOUNTS") or "").strip()
+    if pending_env:
+        env_pending_set = {h.strip() for h in pending_env.split(",") if h.strip()}
+        # 与本地 state 计算的待补集合取交集：本地已成功账号即使误入 PENDING_ACCOUNTS 也坚决跳过
+        pending_set = env_pending_set & state_pending_set
+    else:
+        pending_set = state_pending_set
+
+    target_users = []
+    skipped_users = []
+    for u, h in zip(enabled_users, all_hashes):
+        if h in pending_set:
+            target_users.append(u)
         else:
-            sign_type = "START" if datetime.now(SHANGHAI_TZ).hour < 16 else "END"
+            skipped_users.append(u)
+    return target_users, skipped_users
 
-        all_done = (
-            enabled_count > 0
-            and len(outcomes) == enabled_count
-            and all(o.get("status") in ("success", "already_signed") for o in outcomes)
+
+def _persist_checkin_state_and_check_skip(target_users, all_enabled_users=None, invalid_users=None) -> bool:
+    """
+    按账号哈希持久化 v2 打卡状态；
+    若是兜底任务且待补账号经服务端复核均已打过卡且无配置坏账号，返回 True 以便静默跳过后续流程。
+    """
+    target_enabled = [u for u in (target_users or []) if u.get("enable", True)]
+    all_enabled = [u for u in (all_enabled_users if all_enabled_users is not None else target_enabled) if u.get("enable", True)]
+    target_count = len(target_enabled)
+    try:
+        from modules.checkin_state import (
+            get_account_hash,
+            record_batch_checkin_results,
         )
+        from modules.send_sign_in import dedupe_outcomes_by_account, global_sign_outcomes
+
+        outcomes = dedupe_outcomes_by_account(list(global_sign_outcomes))
+        default_sign_type = _resolve_current_sign_type()
+
+        expected_hashes = [
+            str(u.get("account_hash") or "").strip() or get_account_hash(str(u.get("phone") or "").strip())
+            for u in all_enabled
+            if u.get("account_hash") or u.get("phone")
+        ]
+
+        # 按每个 outcome 各自的 sign_type 分组落盘，避免错峰跨 16:00 班次边界时错记到同一班次
+        records_by_shift = {}
+        for idx, o in enumerate(outcomes):
+            acc_hash = str(o.get("account_hash") or "").strip()
+            if not acc_hash and idx < len(target_enabled):
+                acc_hash = str(target_enabled[idx].get("account_hash") or "").strip() or get_account_hash(
+                    str(target_enabled[idx].get("phone") or "").strip()
+                )
+            if not acc_hash:
+                continue
+            item_sign_type = str(o.get("sign_type") or "").strip().upper()
+            if item_sign_type not in ("START", "END"):
+                item_sign_type = default_sign_type
+            st = str(o.get("status") or "failed")
+            records_by_shift.setdefault(item_sign_type, []).append(
+                {
+                    "account_hash": acc_hash,
+                    "ok": st in ("success", "already_signed"),
+                    "status": st,
+                    "detail": str(o.get("detail") or ""),
+                }
+            )
+
+        for shift_type, shift_records in records_by_shift.items():
+            record_batch_checkin_results(
+                sign_type=shift_type,
+                account_records=shift_records,
+                run_id=os.getenv("GITHUB_RUN_ID", ""),
+                expected_hashes=expected_hashes if (len(records_by_shift) == 1 and expected_hashes) else None,
+            )
+
         all_already_signed = (
-            enabled_count > 0
-            and len(outcomes) == enabled_count
+            target_count > 0
+            and len(outcomes) == target_count
             and all(o.get("status") == "already_signed" for o in outcomes)
         )
-        detail = "; ".join(str(o.get("detail", "")) for o in outcomes if o.get("detail")) or (
-            "打卡完成" if all_done else "打卡未全部完成"
-        )
-        record_checkin_result(
-            sign_type=sign_type,
-            ok=all_done,
-            detail=detail,
-            run_id=os.getenv("GITHUB_RUN_ID", ""),
-        )
         is_fallback = os.environ.get("IS_FALLBACK_RUN", "").strip().lower() in ("1", "true", "yes")
-        return bool(is_fallback and all_already_signed)
+        return bool(is_fallback and not invalid_users and all_already_signed)
     except Exception as e:
         print(f"[CHECKIN_STATE_WARN] 保存打卡状态失败: {e}", flush=True)
         return False
 
 
+def format_summary_text(
+    mode: str,
+    outcomes: list,
+    report_res: dict,
+    invalid_users: list = None,
+    warnings: list = None,
+    skipped_completed_count: int = 0,
+    auth_infos: list = None,
+    proxy_notice: str = "",
+) -> tuple[str, str]:
+    """
+    构造面向邮件与 Server酱的逐账号可读汇总文本（不再 dump 原始 JSON），
+    返回 (overall_tag, body_text)。
+    """
+    from modules.checkin_state import redact_sensitive_text
+    from modules.send_sign_in import dedupe_outcomes_by_account
+
+    outcomes = dedupe_outcomes_by_account(list(outcomes or []))
+    invalid_users = list(invalid_users or [])
+    warnings = list(warnings or [])
+    auth_infos = list(auth_infos or [])
+
+    clock_ok = sum(1 for o in outcomes if o.get("status") in ("success", "already_signed"))
+    clock_fail = sum(1 for o in outcomes if o.get("status") not in ("success", "already_signed"))
+    bad_cnt = len(invalid_users)
+
+    report_status = report_res.get("status", "") if isinstance(report_res, dict) else ""
+    report_has_err = report_status in ("error", "partial_success")
+    report_has_ok = report_status in ("success", "partial_success")
+
+    has_any_fail = clock_fail > 0 or bad_cnt > 0 or report_has_err or bool(auth_infos)
+    has_any_ok = clock_ok > 0 or skipped_completed_count > 0 or report_has_ok
+
+    if auth_infos:
+        overall_tag = "需安全验证"
+    elif has_any_fail and has_any_ok:
+        overall_tag = "部分成功"
+    elif has_any_fail:
+        overall_tag = "存在异常"
+    elif has_any_ok:
+        overall_tag = "全部成功"
+    else:
+        overall_tag = "已跳过"
+
+    lines = [f"工学云自动化运行汇总（模式: {mode} | 状态: {overall_tag}）"]
+
+    if mode != "report":
+        lines.append("\n【打卡明细】")
+        if skipped_completed_count > 0:
+            lines.append(f"- ⏭️ 已跳过今日此前已成功的账号: {skipped_completed_count} 个")
+        if outcomes:
+            for o in outcomes:
+                label = o.get("label") or f"[{o.get('remark', 'Default')}/***]"
+                st = o.get("status", "failed")
+                detail = str(o.get("detail") or "").strip()
+                if st == "success":
+                    lines.append(f"- ✅ {label} 成功（{detail or '打卡成功'}）")
+                elif st == "already_signed":
+                    lines.append(f"- ⏭️ {label} 今日已打卡（跳过）")
+                elif st == "auth_required":
+                    lines.append(f"- ⚠️ {label} 需支付宝实名核验（{detail}）")
+                else:
+                    lines.append(f"- ❌ {label} 失败（{detail or '未知错误'}）")
+        elif skipped_completed_count == 0:
+            lines.append("- 无本次执行打卡记录")
+
+    if invalid_users:
+        lines.append("\n【配置异常账号（已跳过）】")
+        for bad in invalid_users:
+            lines.append(f"- ❌ {bad.get('label', '[账号/***]')}: {bad.get('reason', '配置校验失败')}")
+
+    if warnings:
+        lines.append("\n【配置警告】")
+        for warn in warnings:
+            lines.append(f"- ⚠️ {redact_sensitive_text(str(warn))}")
+
+    if mode != "clock" and isinstance(report_res, dict):
+        lines.append("\n【周月报明细】")
+        details = report_res.get("details")
+        if isinstance(details, list) and details:
+            for item in details:
+                u_label = item.get("user", "[账号/***]")
+                st = item.get("status", "unknown")
+                msg = str(item.get("message") or "").strip()
+                icon = "✅" if st == "success" else ("⏭️" if st == "skipped" else ("⚠️" if st == "partial_success" else "❌"))
+                lines.append(f"- {icon} {u_label} [{st}] {msg}")
+        else:
+            u_label = str(report_res.get("user") or "").strip()
+            st = report_res.get("status", "skipped")
+            msg = str(report_res.get("message") or "").strip()
+            icon = "✅" if st == "success" else ("⏭️" if st == "skipped" else ("⚠️" if st == "partial_success" else "❌"))
+            prefix = f"{u_label} " if u_label else ""
+            lines.append(f"- {icon} {prefix}[{st}] {msg}")
+
+    if auth_infos:
+        lines.append("\n【重要：工学云 304 安全风控提示】")
+        for info in auth_infos:
+            a_label = info.get("account_label") or "[Default/***]"
+            out_no = info.get("outRegisterNo", "")
+            reg_url = info.get("registerUrl", "")
+            lines.append(f"- 触发账号: {a_label}")
+            lines.append(f"  验证单号: {out_no}")
+            lines.append(f"  支付宝直跳链接: {reg_url}")
+
+    body = "\n".join(lines)
+    if proxy_notice:
+        body += proxy_notice
+    return overall_tag, redact_sensitive_text(body)
+
+
 def run_task(mode="auto"):
-    """执行一次完整的工学云自动化流程（支持 auto / clock / report）"""
+    """执行一次完整的工学云自动化流程（支持 auto / clock / report，完整支持多账户与单账户向后兼容）"""
+    from modules.checkin_state import redact_sensitive_text
+    from modules.save_user_info import clear_all_auth_infos, get_all_auth_infos
+
     print(f"[CLOCK_API_RAW] Initializing GongXueYun Auto with mode={mode}")
 
-    # 1. 节假日智能跳过（默认周六打卡，可通过 WORK_ON_SATURDAY 关闭；报告模式不跳过）
+    # 0. 全模式入口清理 304 内存残留，防止 report 模式或同进程复用串入上轮验证链接
+    clear_all_auth_infos()
+
+    # 1. 配置加载与校验前置到节假日判断与 jitter 延迟之前：即使在节假日遇到坏 USERS_JSON 也要当天告警
+    try:
+        users = compat_adapter.ensure_user_env()
+        invalid_users = compat_adapter.get_last_invalid_users()
+        config_warnings = compat_adapter.get_last_warnings()
+    except compat_adapter.ConfigError as cfg_err:
+        err_msg = redact_sensitive_text(str(cfg_err))
+        print(f"[CONFIG_ERROR] {err_msg}", flush=True)
+        compat_adapter.notify_all("工学云配置错误告警", f"❌ 账号配置加载或校验失败：\n{err_msg}")
+        send_email("工学云配置错误告警", f"❌ 账号配置加载或校验失败：\n{err_msg}")
+        raise
+
+    print(
+        f"[CLOCK_API_RAW] Loaded {len(users)} valid enabled user configuration(s)"
+        + (f" ({len(invalid_users)} invalid skipped)" if invalid_users else "")
+    )
+
+    if not users and not invalid_users:
+        print("[CLOCK_API_RAW] No valid user configuration found. Skipping sign-in.")
+        return {"status": "skipped", "reason": "No user"}
+
+    # 2. 节假日智能跳过（默认周六打卡，可通过 WORK_ON_SATURDAY 关闭；报告模式不跳过）
     force_checkin = os.environ.get("FORCE_CHECKIN", "").strip().lower() in ["1", "true", "yes"]
     if mode != "report":
         try:
@@ -346,7 +614,7 @@ def run_task(mode="auto"):
         except Exception as e:
             print(f"[HOLIDAY_CHECK_WARN] 节假日检测异常: {e}，默认继续执行打卡")
 
-    # 2. 拟人化随机延迟 (15~150 秒随机抖动，避免秒级固定打卡特征)
+    # 3. 拟人化随机延迟 (15~150 秒随机抖动，避免秒级固定打卡特征)
     if os.environ.get("GITHUB_ACTIONS") and not force_checkin and mode != "report":
         import random
         delay_sec = random.randint(15, 150)
@@ -355,69 +623,94 @@ def run_task(mode="auto"):
 
     setup_proxy()
 
-    compat_adapter.ensure_user_env()
-    users = load_config()
-    if isinstance(users, dict):
-        users = [users] if users else []
-    print(f"[CLOCK_API_RAW] Loaded {len(users)} user configuration(s)")
+    enabled_users = [u for u in users if u.get("enable", True)]
+    current_sign_type = _resolve_current_sign_type()
 
-    if not users:
-        print("[CLOCK_API_RAW] No valid user configuration found. Skipping sign-in.")
-        return {"status": "skipped", "reason": "No user"}
-
-    clock_res = {}
+    clock_res = []
     report_res = {}
+    skipped_completed_users = []
+    outcomes_snapshot = []
 
     if mode == "report":
         print("[CLOCK_API_RAW] 当前为周月报专项模式，跳过打卡直接执行周月报自动管理与补齐", flush=True)
         clock_res = {"status": "skipped", "message": "Report mode"}
-        report_res = submit_reports(users)
-    elif mode == "clock":
-        clock_res = send_sign_in_threading(users)
-        print(f"[CLOCK_API_RAW] Clock/Sign-in result: {json.dumps(clock_res, ensure_ascii=False)}")
-        silent_skip = _persist_checkin_state_and_check_skip(users)
-        if silent_skip:
-            print("[FALLBACK] 兜底任务经服务端复核今日已打卡，静默结束不再重复通知。", flush=True)
-            return {"clock": clock_res, "report": {"status": "skipped", "message": "Fallback already signed"}}
-        report_res = {"status": "skipped", "message": "Clock only mode"}
+        report_res = submit_reports(enabled_users)
     else:
-        clock_res = send_sign_in_threading(users)
-        print(f"[CLOCK_API_RAW] Clock/Sign-in result: {json.dumps(clock_res, ensure_ascii=False)}")
-        silent_skip = _persist_checkin_state_and_check_skip(users)
-        if silent_skip:
-            print("[FALLBACK] 兜底任务经服务端复核今日已打卡，静默跳过周月报与重复通知。", flush=True)
-            return {"clock": clock_res, "report": {"status": "skipped", "message": "Fallback already signed"}}
-        report_res = submit_reports(users)
-
-    auth_notice = ""
-    try:
-        from modules.save_user_info import latest_auth_info
-        if latest_auth_info and latest_auth_info.get("registerUrl"):
-            reg_url = latest_auth_info.get("registerUrl")
-            out_no = latest_auth_info.get("outRegisterNo")
-            auth_notice = (
-                f"\n\n【重要：工学云 304 安全风控提示】\n"
-                f"平台检测到异地/海外 IP 访问，需在手机支付宝完成一次实名验证：\n"
-                f"1. 最新验证单号: {out_no}\n"
-                f"2. 支付宝直跳验证链接: {reg_url}\n"
-                f"（提示：若后续在 GitHub Secrets 配置国内 PROXY_URL，可避开海外 IP 风控直接打卡成功）"
+        target_users, skipped_completed_users = _filter_fallback_target_users(
+            enabled_users,
+            sign_type=current_sign_type,
+            force_checkin=force_checkin,
+        )
+        if skipped_completed_users:
+            print(
+                f"[FALLBACK] 已跳过今日 {current_sign_type} 已成功的 {len(skipped_completed_users)} 个账号，"
+                f"仅对剩余 {len(target_users)} 个未成功账号执行补打",
+                flush=True,
             )
-            print(f"[CLOCK_API_RAW] {auth_notice}")
+
+        if not target_users and not invalid_users:
+            print("[FALLBACK] 所有启用账号今日均已成功完成打卡，静默跳过后续流程。", flush=True)
+            return {"clock": [], "report": {"status": "skipped", "message": "All accounts already completed"}}
+
+        clock_res = send_sign_in_threading(
+            target_users,
+            invalid_users=invalid_users,
+            total_accounts=len(enabled_users),
+        )
+
+        from modules.send_sign_in import dedupe_outcomes_by_account, global_sign_outcomes
+        outcomes_snapshot = dedupe_outcomes_by_account(list(global_sign_outcomes))
+        print(f"[CLOCK_API_RAW] Clock/Sign-in result: {redact_sensitive_text(json.dumps(clock_res, ensure_ascii=False))}")
+
+        silent_skip = _persist_checkin_state_and_check_skip(
+            target_users,
+            all_enabled_users=enabled_users,
+            invalid_users=invalid_users,
+        )
+        if silent_skip:
+            msg_skip = (
+                "[FALLBACK] 兜底任务经服务端复核今日已打卡，静默结束不再重复通知。"
+                if mode == "clock"
+                else "[FALLBACK] 兜底任务经服务端复核今日已打卡，静默跳过周月报与重复通知。"
+            )
+            print(msg_skip, flush=True)
+            return {"clock": clock_res, "report": {"status": "skipped", "message": "Fallback already signed"}}
+
+        if mode == "clock":
+            report_res = {"status": "skipped", "message": "Clock only mode"}
+        else:
+            # 兜底模式只对本次待补账号执行周月报，已成功跳过账号绝不重复执行周月报
+            report_res = submit_reports(target_users)
+
+    auth_infos = []
+    try:
+        auth_infos = get_all_auth_infos()
     except Exception as e:
         print(f"[CLOCK_API_RAW] Error compiling auth notice: {e}")
 
-    notify_content = (
-        f"工学云自动化运行结果 ({mode}):\n"
-        f"打卡结果: {json.dumps(clock_res, ensure_ascii=False)}\n"
-        f"报告结果: {json.dumps(report_res, ensure_ascii=False)}"
-        f"{PROXY_FALLBACK_NOTICE}{auth_notice}"
+    overall_tag, notify_content = format_summary_text(
+        mode=mode,
+        outcomes=outcomes_snapshot,
+        report_res=report_res,
+        invalid_users=invalid_users,
+        warnings=config_warnings,
+        skipped_completed_count=len(skipped_completed_users),
+        auth_infos=auth_infos,
+        proxy_notice=PROXY_FALLBACK_NOTICE,
     )
-    compat_adapter.notify_all("工学云打卡与周月报通知", notify_content)
+    if auth_infos:
+        print(f"[CLOCK_API_RAW] 存在 {len(auth_infos)} 个账号待完成 304 安全验证", flush=True)
 
-    email_subject = "工学云需要安全验证提醒" if auth_notice else "工学云自动打卡与报告结果通知"
+    compat_adapter.notify_all(f"工学云打卡与周月报通知（{overall_tag}）", notify_content)
+
+    email_subject = (
+        f"工学云需要安全验证提醒（{len(auth_infos)}个账号）"
+        if auth_infos
+        else f"工学云自动打卡与报告结果通知（{overall_tag}）"
+    )
     send_email(email_subject, notify_content)
 
-    # 3. 自动清理与归档已超时的历史 Issue，保持仓库看板清爽干净
+    # 4. 自动清理与归档已超时的历史 Issue，保持仓库看板清爽干净
     try:
         from modules.clean_issues import clean_old_issues
         clean_old_issues(keep_open_max=2)

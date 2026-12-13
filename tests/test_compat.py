@@ -62,11 +62,8 @@ class TestCompatAdapter(unittest.TestCase):
         self.assertEqual(res[0]["phone"], "13900139000")
         self.assertEqual(res[0]["password"], "mypassword")
         self.assertEqual(res[0]["province"], "浙江省")
-
-        user_env_str = os.environ.get("USER")
-        self.assertIsNotNone(user_env_str)
-        loaded = json.loads(user_env_str)
-        self.assertEqual(loaded[0]["phone"], "13900139000")
+        # 不再回写 os.environ["USER"]，避免同进程二次加载触发严格校验分叉
+        self.assertIsNone(os.environ.get("USER"))
 
     def test_empty_config_handling(self):
         if "USER" in os.environ:
@@ -333,7 +330,7 @@ class TestCompatAdapter(unittest.TestCase):
 
         fake_users = [{"phone": "13800138000", "enable": True}]
 
-        def fake_send_threading(users):
+        def fake_send_threading(users, invalid_users=None, total_accounts=None):
             send_sign_in.global_sign_outcomes.clear()
             send_sign_in.global_sign_outcomes.append(
                 {"sign_type": "START", "status": "already_signed", "detail": "服务端确认今日已打卡"}
@@ -345,8 +342,8 @@ class TestCompatAdapter(unittest.TestCase):
             with (
                 patch("modules.holiday_filter.check_workday_status", return_value=(True, "工作日")),
                 patch("gongxueyun_auto.setup_proxy"),
-                patch("gongxueyun_auto.compat_adapter.ensure_user_env"),
-                patch("gongxueyun_auto.load_config", return_value=fake_users),
+                patch("gongxueyun_auto.compat_adapter.ensure_user_env", return_value=fake_users),
+                patch("gongxueyun_auto.compat_adapter.get_last_invalid_users", return_value=[]),
                 patch("gongxueyun_auto.send_sign_in_threading", side_effect=fake_send_threading),
                 patch("gongxueyun_auto.submit_reports") as mock_reports,
                 patch("gongxueyun_auto.compat_adapter.notify_all") as mock_notify,
@@ -822,7 +819,15 @@ class TestCompatAdapter(unittest.TestCase):
 
         notices = []
 
-        def fake_notice(out_no, reg_url, sign_type="打卡", is_refresh=False, refresh_reason=""):
+        def fake_notice(
+            out_no,
+            reg_url,
+            sign_type="打卡",
+            is_refresh=False,
+            refresh_reason="",
+            account_label="",
+            push_key_override=None,
+        ):
             notices.append((out_no, is_refresh, refresh_reason))
             return None
 

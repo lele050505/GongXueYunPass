@@ -1,17 +1,34 @@
 [
   {
-    "remark": "自定义用户备注名称",
-    "phone": "手机号",
-    "password": "密码",
-    "province": "xx省",
-    "city": "xx市",
-    "area": "xx区",
-    "address": "最终打卡页面显示的文字，xx省 · xx市 · 某路边",
-    "longitude": "经度(精确到小数点后六位)",
-    "latitude": "纬度(精确到小数点后六位)",
+    "remark": "账号A-示例",
+    "phone": "13800138001",
+    "password": "your_password_a",
+    "province": "浙江省",
+    "city": "杭州市",
+    "area": "西湖区",
+    "address": "浙江省 · 杭州市 · 西湖区XX科技园",
+    "longitude": "120.155070",
+    "latitude": "30.274085",
     "randomLocation": true,
     "enable": true,
-    "desc": "打卡备注",
-    "pushKey": "pushplus官网获取的key，需要实名"
+    "reportEnabled": true,
+    "desc": "日常实习打卡",
+    "pushKey": "your_pushplus_token_a"
+  },
+  {
+    "remark": "账号B-示例",
+    "phone": "13900139002",
+    "password": "your_password_b",
+    "province": "江苏省",
+    "city": "南京市",
+    "area": "鼓楼区",
+    "address": "江苏省 · 南京市 · 鼓楼区XX软件园",
+    "longitude": "118.769000",
+    "latitude": "32.066000",
+    "randomLocation": true,
+    "enable": true,
+    "reportEnabled": false,
+    "desc": "日常实习打卡",
+    "pushKey": "your_pushplus_token_b"
   }
 ]
