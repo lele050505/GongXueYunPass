@@ -3,6 +3,7 @@
 [![GitHub Actions](https://img.shields.io/badge/GitHub%20Actions-Automated-green.svg)](https://github.com/lele050505/GongXueYunPass/actions)
 [![Python Version](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-MIT-orange.svg)](LICENSE)
+[![QQ Group](https://img.shields.io/badge/QQ%E4%BA%A4%E6%B5%81%E7%BE%A4-1128282535-12B7F5.svg)](#-%E5%BC%80%E5%8F%91%E4%B8%8E%E4%BA%A4%E6%B5%81)
 
 > 🚀 **全面适配工学云（蘑菇钉）最新 v6.0 API**。支持上下班双保险自动打卡、节假日跳过（周六保留）、周报问卷首项自动填写与历史去重延续、**短效动态代理自动重试与 30 分钟手机刷脸轮询断连保护**、微信/邮件/GitHub Issue 联动通知，纯 **GitHub Actions 云端 0 设备全托管**。
 
@@ -211,6 +212,13 @@ python -m unittest discover -s tests -v
 1. 本项目仅供学习、研究 Python 接口调用、自动化工作流及 GitHub Actions 流程编排使用。
 2. 请遵守所在高校与实习单位的相关考勤管理制度，合理合规使用，因违规使用造成的任何后果由使用者本人承担。
 3. 本项目严禁用于商业牟利及非法用途。
+
+---
+
+## 💬 开发与交流
+
+- **QQ 开发交流群**：`1128282535`（欢迎加入交流项目开发、部署排障与功能建议）
+- **隐私提醒**：在群内或 Issue 提问时，请务必对手机号、密码、Token、代理账密与真实定位做好脱敏处理。
 
 ---
 
