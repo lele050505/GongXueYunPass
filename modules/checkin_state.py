@@ -34,6 +34,12 @@ SIGN_TYPE_CN = {
     "START": "上班",
     "END": "下班",
 }
+# GitHub Actions schedule 合法执行时段窗口（北京时间 (start_h, start_m) ~ (end_h, end_m)），
+# 防止免费 cron 队列积压 10+ 小时跨日/跨班次乱打（workflow_dispatch 手动/ECS 触发不受此限制）
+SCHEDULE_VALID_WINDOWS = {
+    "START": ((6, 0), (14, 30)),
+    "END": ((16, 0), (23, 30)),
+}
 STATE_VERSION = 2
 RETENTION_DAYS = 7
 REPORT_RETENTION_DAYS = 90
@@ -529,16 +535,36 @@ def extract_enabled_account_hashes_from_env(config_path: str = "user.json"):
     return hashes, "", invalid_count
 
 
+def is_within_schedule_window(sign_type: str, now=None) -> tuple[bool, str]:
+    """检查当前北京时间是否落在 schedule 定时允许的合法班次窗口内，防止严重延迟跨日乱打"""
+    norm_type = str(sign_type or "").strip().upper()
+    window = SCHEDULE_VALID_WINDOWS.get(norm_type)
+    if not window:
+        return True, ""
+    current = _now_shanghai(now)
+    (sh, sm), (eh, em) = window
+    cur_mins = current.hour * 60 + current.minute
+    start_mins = sh * 60 + sm
+    end_mins = eh * 60 + em
+    window_str = f"{sh:02d}:{sm:02d}~{eh:02d}:{em:02d}"
+    if start_mins <= cur_mins <= end_mins:
+        return True, window_str
+    return False, f"当前时间 {current.strftime('%H:%M')} 已偏离{SIGN_TYPE_CN.get(norm_type, norm_type)}合法窗口({window_str})"
+
+
 def evaluate_fallback_gate(
     schedule_expr: str,
     event_name: str,
     now=None,
     state_file=None,
     account_hashes=None,
+    dispatch_is_fallback: bool = False,
+    dispatch_sign_type: str = "",
 ) -> dict:
     """
     综合评估当前触发是否需要运行及待补账号哈希列表：
-    - 非兜底定时：正常执行；
+    - schedule 定时先做合法时段窗口校验（防止 GitHub 队列严重积压导致跨日/跨班次乱打）；
+    - 支持 schedule 兜底定时以及 workflow_dispatch(is_fallback=true, sign_type=START|END)（如 ECS crontab 准点兜底）；
     - 休息日已跳过：秒跳过；
     - 多账号兜底：仅当全部启用账号今日该班次均已成功才秒跳过，部分成功时仅输出待补账号哈希。
     """
@@ -546,18 +572,40 @@ def evaluate_fallback_gate(
     norm_sched = str(schedule_expr or "").strip()
     sign_type = resolve_schedule_sign_type(norm_sched, norm_event)
 
-    if norm_event != "schedule" or norm_sched not in FALLBACK_SCHEDULE_MAP:
+    # 1. GitHub Actions schedule 合法时段窗口熔断（防止 14~16 小时队列积压跨日乱打）
+    if norm_event == "schedule" and sign_type:
+        in_win, win_info = is_within_schedule_window(sign_type, now=now)
+        if not in_win:
+            return {
+                "should_run": False,
+                "is_fallback": norm_sched in FALLBACK_SCHEDULE_MAP,
+                "reason": f"[SCHEDULE_WINDOW_GUARD] GitHub定时({norm_sched})严重延迟，{win_info}，自动跳过防止乱打",
+                "sign_type": sign_type,
+                "pending_hashes": [],
+                "completed_hashes": [],
+                "total_accounts": len(account_hashes) if isinstance(account_hashes, list) else 0,
+            }
+
+    is_sched_fallback = norm_event == "schedule" and norm_sched in FALLBACK_SCHEDULE_MAP
+    norm_dispatch_type = str(dispatch_sign_type or "").strip().upper()
+    is_dispatch_fb = (
+        norm_event == "workflow_dispatch"
+        and bool(dispatch_is_fallback)
+        and norm_dispatch_type in SIGN_TYPE_CN
+    )
+
+    if not is_sched_fallback and not is_dispatch_fb:
         return {
             "should_run": True,
             "is_fallback": False,
             "reason": "非二次兜底定时触发，正常执行",
-            "sign_type": sign_type,
+            "sign_type": sign_type or (norm_dispatch_type if norm_dispatch_type in SIGN_TYPE_CN else ""),
             "pending_hashes": list(account_hashes) if isinstance(account_hashes, list) else [],
             "completed_hashes": [],
             "total_accounts": len(account_hashes) if isinstance(account_hashes, list) else 0,
         }
 
-    fb_sign_type = FALLBACK_SCHEDULE_MAP[norm_sched]
+    fb_sign_type = FALLBACK_SCHEDULE_MAP[norm_sched] if is_sched_fallback else norm_dispatch_type
     type_cn = SIGN_TYPE_CN[fb_sign_type]
     current = _now_shanghai(now)
     today_str = current.strftime("%Y-%m-%d")
@@ -691,11 +739,15 @@ def main():
     if args.command == "check":
         sched = args.schedule if args.schedule is not None else os.environ.get("GITHUB_EVENT_SCHEDULE", "")
         ev = args.event if args.event is not None else os.environ.get("GITHUB_EVENT_NAME", "")
+        dispatch_is_fb = parse_bool_flag(os.environ.get("INPUT_IS_FALLBACK"), default=False) is True
+        dispatch_sign_type = os.environ.get("INPUT_SIGN_TYPE", "").strip().upper()
         acc_hashes, cfg_err, invalid_count = extract_enabled_account_hashes_from_env()
         if cfg_err:
             # 配置解析异常时不静默跳过，放行主脚本显式报错告警
-            sign_type = resolve_schedule_sign_type(schedule_expr=sched, event_name=ev)
-            is_fb = str(ev or "").strip() == "schedule" and str(sched or "").strip() in FALLBACK_SCHEDULE_MAP
+            sign_type = resolve_schedule_sign_type(schedule_expr=sched, event_name=ev) or dispatch_sign_type
+            is_fb = (str(ev or "").strip() == "schedule" and str(sched or "").strip() in FALLBACK_SCHEDULE_MAP) or (
+                str(ev or "").strip() == "workflow_dispatch" and dispatch_is_fb
+            )
             print(
                 f"[FALLBACK_GATE] event={ev!r} schedule={sched!r} "
                 f"should_run=True is_fallback={is_fb} sign_type={sign_type!r} -> 账号配置存在解析异常({cfg_err})，放行主脚本显式报错",
@@ -709,6 +761,8 @@ def main():
             event_name=ev,
             state_file=args.state_file,
             account_hashes=acc_hashes if acc_hashes else None,
+            dispatch_is_fallback=dispatch_is_fb,
+            dispatch_sign_type=dispatch_sign_type,
         )
         pending_hashes = gate["pending_hashes"]
         invalid_note = f" invalid_accounts={invalid_count}" if invalid_count else ""

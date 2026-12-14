@@ -15,6 +15,10 @@ on:
         description: "是否强制触发(测试验证码): true/false"
         required: false
         default: "false"
+      is_fallback:
+        description: "是否为二次兜底触发(如外部ECS定时触发): true/false"
+        required: false
+        default: "false"
   schedule:
     # 考勤定时调度（错峰分钟避开整点/半点排队高峰，前置门禁仅在首次未成功时才运行二次兜底）：
     # 1. 每天早晨 09:17 (UTC 01:17) 正常上班打卡
@@ -57,6 +61,8 @@ jobs:
         env:
           GITHUB_EVENT_NAME: ${{ github.event_name }}
           GITHUB_EVENT_SCHEDULE: ${{ github.event.schedule }}
+          INPUT_IS_FALLBACK: ${{ inputs.is_fallback }}
+          INPUT_SIGN_TYPE: ${{ inputs.sign_type }}
           # 仅用于纯标准库门禁计算脱敏账号哈希与待补名单，脚本绝不打印明文凭据
           USERS_JSON: ${{ secrets.USERS_JSON }}
           USER: ${{ secrets.USER }}

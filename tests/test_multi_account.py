@@ -326,10 +326,22 @@ class TestMultiAccountUpgrade(unittest.TestCase):
                 expected_hashes=[h_a, h_b],
             )
 
-            # 1) 验证 CLI 门禁输出仅含 B 的哈希，且绝不输出明文手机号
+            # 1) 验证 CLI 门禁输出仅含 B 的哈希，且绝不输出明文手机号（固定在上班兜底合法窗口 11:13）
             cli_buf = io.StringIO()
+            fixed_morning = datetime(2026, 12, 14, 11, 13, tzinfo=checkin_state.SHANGHAI_TZ)
+            checkin_state.record_batch_checkin_results(
+                "START",
+                [
+                    {"account_hash": h_a, "ok": True, "status": "success", "detail": "A主打卡成功"},
+                    {"account_hash": h_b, "ok": False, "status": "failed", "detail": "B主打卡超时"},
+                ],
+                now=fixed_morning,
+                state_file=sf,
+                expected_hashes=[h_a, h_b],
+            )
             with (
                 redirect_stdout(cli_buf),
+                patch("modules.checkin_state._now_shanghai", return_value=fixed_morning),
                 patch("sys.argv", ["checkin_state", "check", "--schedule", "13 3 * * *", "--event", "schedule", "--state-file", sf]),
             ):
                 checkin_state.main()
@@ -381,7 +393,7 @@ class TestMultiAccountUpgrade(unittest.TestCase):
 
             # 3) B 补打成功后，再次走门禁全部成功 -> 秒跳过
             gate_after = checkin_state.evaluate_fallback_gate(
-                "13 3 * * *", "schedule", state_file=sf, account_hashes=[h_a, h_b]
+                "13 3 * * *", "schedule", now=datetime.now(checkin_state.SHANGHAI_TZ).replace(hour=11, minute=15), state_file=sf, account_hashes=[h_a, h_b]
             )
             self.assertFalse(gate_after["should_run"])
             self.assertEqual(gate_after["pending_hashes"], [])
@@ -1110,6 +1122,73 @@ class TestMultiAccountUpgrade(unittest.TestCase):
         self.assertIn("MAX_WORKERS=0", out)
         self.assertIn("ACCOUNT_STAGGER_MAX='xyz'", out)
         self.assertIn("ACCOUNT_STAGGER_SECONDS=-5", out)
+
+    def test_schedule_window_guard_blocks_severely_delayed_cron(self):
+        """时段窗口门禁：拦截 GitHub Actions 延迟 14~16 小时跨日/跨班次漂移的 schedule 定时"""
+        # 1) 上班兜底漂到次日凌晨 01:30 -> 必须拦截
+        midnight = datetime(2026, 12, 14, 1, 30, tzinfo=checkin_state.SHANGHAI_TZ)
+        g1 = checkin_state.evaluate_fallback_gate("13 3 * * *", "schedule", now=midnight)
+        self.assertFalse(g1["should_run"])
+        self.assertIn("SCHEDULE_WINDOW_GUARD", g1["reason"])
+
+        # 2) 下班主打卡漂到次日早上 07:54 -> 必须拦截
+        morning = datetime(2026, 12, 14, 7, 54, tzinfo=checkin_state.SHANGHAI_TZ)
+        g2 = checkin_state.evaluate_fallback_gate("17 8 * * *", "schedule", now=morning)
+        self.assertFalse(g2["should_run"])
+        self.assertIn("SCHEDULE_WINDOW_GUARD", g2["reason"])
+
+        # 3) 下班兜底漂到次日上午 10:00 -> 必须拦截
+        late_morning = datetime(2026, 12, 14, 10, 0, tzinfo=checkin_state.SHANGHAI_TZ)
+        g3 = checkin_state.evaluate_fallback_gate("23 10 * * *", "schedule", now=late_morning)
+        self.assertFalse(g3["should_run"])
+        self.assertIn("SCHEDULE_WINDOW_GUARD", g3["reason"])
+
+        # 4) 合法时段窗口内正常放行
+        ok_start = datetime(2026, 12, 14, 9, 25, tzinfo=checkin_state.SHANGHAI_TZ)
+        ok_end = datetime(2026, 12, 14, 17, 25, tzinfo=checkin_state.SHANGHAI_TZ)
+        self.assertTrue(checkin_state.evaluate_fallback_gate("17 1 * * *", "schedule", now=ok_start)["should_run"])
+        self.assertTrue(checkin_state.evaluate_fallback_gate("17 8 * * *", "schedule", now=ok_end)["should_run"])
+
+        # 5) workflow_dispatch 手动/ECS 触发不受 schedule 窗口限制
+        self.assertTrue(
+            checkin_state.evaluate_fallback_gate("", "workflow_dispatch", now=midnight, dispatch_sign_type="END")["should_run"]
+        )
+
+    def test_workflow_dispatch_fallback_gate_for_ecs_cron(self):
+        """ECS crontab 触发 workflow_dispatch(is_fallback=true) 时同样支持首次成功后秒跳过与仅补失败账号"""
+        now = datetime(2026, 12, 14, 19, 23, tzinfo=checkin_state.SHANGHAI_TZ)
+        h_a = account_config.get_account_hash("13800138001")
+        h_b = account_config.get_account_hash("13800138002")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sf = os.path.join(tmpdir, "checkin_state.json")
+            # 仅 A 成功、B 失败 -> ECS 兜底应放行且只补 B
+            checkin_state.record_batch_checkin_results(
+                "END",
+                [
+                    {"account_hash": h_a, "ok": True, "status": "success", "detail": "A成功"},
+                    {"account_hash": h_b, "ok": False, "status": "failed", "detail": "B失败"},
+                ],
+                now=now,
+                state_file=sf,
+                expected_hashes=[h_a, h_b],
+            )
+            g_partial = checkin_state.evaluate_fallback_gate(
+                "", "workflow_dispatch", now=now, state_file=sf,
+                account_hashes=[h_a, h_b], dispatch_is_fallback=True, dispatch_sign_type="END",
+            )
+            self.assertTrue(g_partial["should_run"])
+            self.assertTrue(g_partial["is_fallback"])
+            self.assertEqual(g_partial["pending_hashes"], [h_b])
+
+            # B 也成功后 -> ECS 兜底直接秒跳过
+            checkin_state.record_account_checkin_result("13800138002", "END", ok=True, status="success", now=now, state_file=sf)
+            g_done = checkin_state.evaluate_fallback_gate(
+                "", "workflow_dispatch", now=now, state_file=sf,
+                account_hashes=[h_a, h_b], dispatch_is_fallback=True, dispatch_sign_type="END",
+            )
+            self.assertFalse(g_done["should_run"])
+            self.assertTrue(g_done["is_fallback"])
 
 
 if __name__ == "__main__":

@@ -249,8 +249,9 @@ class TestCompatAdapter(unittest.TestCase):
             self.assertFalse(should_run)
             self.assertTrue(is_fb)
 
+            evening_now = datetime(2026, 12, 1, 18, 30, tzinfo=checkin_state.SHANGHAI_TZ)
             should_end, is_end_fb, _ = checkin_state.should_run_fallback(
-                "23 10 * * *", "schedule", now=now, state_file=state_path
+                "23 10 * * *", "schedule", now=evening_now, state_file=state_path
             )
             self.assertTrue(should_end)
             self.assertTrue(is_end_fb)
