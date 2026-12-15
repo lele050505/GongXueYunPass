@@ -63,10 +63,19 @@ jobs:
           GITHUB_EVENT_SCHEDULE: ${{ github.event.schedule }}
           INPUT_IS_FALLBACK: ${{ inputs.is_fallback }}
           INPUT_SIGN_TYPE: ${{ inputs.sign_type }}
+          INPUT_FORCE_CHECKIN: ${{ inputs.force_checkin }}
           # 仅用于纯标准库门禁计算脱敏账号哈希与待补名单，脚本绝不打印明文凭据
           USERS_JSON: ${{ secrets.USERS_JSON }}
           USER: ${{ secrets.USER }}
           PHONE: ${{ secrets.PHONE }}
+          PASSWORD: ${{ secrets.PASSWORD }}
+          PROVINCE: ${{ secrets.PROVINCE }}
+          CITY: ${{ secrets.CITY }}
+          AREA: ${{ secrets.AREA }}
+          ADDRESS: ${{ secrets.ADDRESS }}
+          LONGITUDE: ${{ secrets.LONGITUDE }}
+          LATITUDE: ${{ secrets.LATITUDE }}
+          DESCRIPTION: ${{ secrets.DESCRIPTION }}
         run: python3 -m modules.checkin_state check
 
       - name: Set up Python 3.10
