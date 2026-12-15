@@ -741,10 +741,26 @@ def main():
         ev = args.event if args.event is not None else os.environ.get("GITHUB_EVENT_NAME", "")
         dispatch_is_fb = parse_bool_flag(os.environ.get("INPUT_IS_FALLBACK"), default=False) is True
         dispatch_sign_type = os.environ.get("INPUT_SIGN_TYPE", "").strip().upper()
+        dispatch_force = parse_bool_flag(os.environ.get("INPUT_FORCE_CHECKIN"), default=False) is True
         acc_hashes, cfg_err, invalid_count = extract_enabled_account_hashes_from_env()
+        # 窗口门禁优先于一切放行（含配置异常放行），防延迟/误触发凌晨打卡
+        _ev = str(ev or "").strip()
+        _sign = resolve_schedule_sign_type(schedule_expr=sched, event_name=ev) or dispatch_sign_type
+        _guard_type = _sign if _ev == "schedule" else (dispatch_sign_type if _ev == "workflow_dispatch" and not dispatch_force else "")
+        if _ev == "schedule" and not _sign:
+            print(f"[FALLBACK_GATE] event={ev!r} schedule={sched!r} should_run=False -> [SCHEDULE_UNKNOWN_GUARD] 未识别的 schedule 表达式，fail-closed 跳过", flush=True)
+            _write_github_output(False, False, sign_type="", pending_hashes=[])
+            return
+        if _guard_type in SIGN_TYPE_CN:
+            _in_win, _win_info = is_within_schedule_window(_guard_type)
+            if not _in_win:
+                _is_fb = str(sched or "").strip() in FALLBACK_SCHEDULE_MAP or dispatch_is_fb
+                print(f"[FALLBACK_GATE] event={ev!r} schedule={sched!r} should_run=False is_fallback={_is_fb} sign_type={_guard_type!r} -> [WINDOW_GUARD] {_win_info}，自动跳过防止凌晨误打", flush=True)
+                _write_github_output(False, _is_fb, sign_type=_guard_type, pending_hashes=[])
+                return
         if cfg_err:
-            # 配置解析异常时不静默跳过，放行主脚本显式报错告警
-            sign_type = resolve_schedule_sign_type(schedule_expr=sched, event_name=ev) or dispatch_sign_type
+            # 配置解析异常时不静默跳过，放行主脚本显式报错告警（仅窗口内）
+            sign_type = _sign
             is_fb = (str(ev or "").strip() == "schedule" and str(sched or "").strip() in FALLBACK_SCHEDULE_MAP) or (
                 str(ev or "").strip() == "workflow_dispatch" and dispatch_is_fb
             )
