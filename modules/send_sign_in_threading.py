@@ -258,6 +258,15 @@ def send_sign_in_threading(users, invalid_users=None, total_accounts=None):
         ]
         bucket_outcomes = bucket["outcomes"]
         bucket_invalid = bucket["invalid"]
+        # 兜底任务且该推送组全部账号首次已打卡成功：不重复推送 PushPlus
+        if (
+            is_fallback
+            and bucket_outcomes
+            and not bucket_invalid
+            and all(o.get("status") == "already_signed" for o in bucket_outcomes)
+        ):
+            print("[FALLBACK] 该推送组全部账号今日已打卡，跳过 PushPlus 重复推送", flush=True)
+            continue
         total_items = len(bucket_outcomes) + len(bucket_invalid)
         ok_items = sum(1 for o in bucket_outcomes if o.get("status") in ("success", "already_signed"))
         fail_items = total_items - ok_items
