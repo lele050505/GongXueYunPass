@@ -10,7 +10,7 @@
 #   GITHUB_PAT="github_pat_xxx"   # 仅需该仓库 Actions: Read and write 权限
 #
 # Crontab 示例（确保服务器时区为 Asia/Shanghai）：
-#   17 9  * * * /usr/local/bin/trigger_gxy.sh START false >> /var/log/gxy_trigger.log 2>&1
+#   30 9  * * * /usr/local/bin/trigger_gxy.sh START false >> /var/log/gxy_trigger.log 2>&1
 #   13 11 * * * /usr/local/bin/trigger_gxy.sh START true  >> /var/log/gxy_trigger.log 2>&1
 #   17 17 * * * /usr/local/bin/trigger_gxy.sh END   false >> /var/log/gxy_trigger.log 2>&1
 #   23 19 * * * /usr/local/bin/trigger_gxy.sh END   true  >> /var/log/gxy_trigger.log 2>&1
