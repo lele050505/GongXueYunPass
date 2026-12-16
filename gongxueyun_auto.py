@@ -387,7 +387,7 @@ def _filter_fallback_target_users(enabled_users: list, sign_type: str, force_che
 def _persist_checkin_state_and_check_skip(target_users, all_enabled_users=None, invalid_users=None) -> bool:
     """
     按账号哈希持久化 v2 打卡状态；
-    若是兜底任务且待补账号经服务端复核均已打过卡且无配置坏账号，返回 True 以便静默跳过后续流程。
+    非强制运行时，若本次目标账号经服务端复核均已打过卡且无配置坏账号，返回 True 以便静默跳过后续流程。
     """
     target_enabled = [u for u in (target_users or []) if u.get("enable", True)]
     all_enabled = [u for u in (all_enabled_users if all_enabled_users is not None else target_enabled) if u.get("enable", True)]
@@ -444,8 +444,8 @@ def _persist_checkin_state_and_check_skip(target_users, all_enabled_users=None, 
             and len(outcomes) == target_count
             and all(o.get("status") == "already_signed" for o in outcomes)
         )
-        is_fallback = os.environ.get("IS_FALLBACK_RUN", "").strip().lower() in ("1", "true", "yes")
-        return bool(is_fallback and not invalid_users and all_already_signed)
+        force_checkin = os.environ.get("FORCE_CHECKIN", "").strip().lower() in ("1", "true", "yes")
+        return bool(not force_checkin and not invalid_users and all_already_signed)
     except Exception as e:
         print(f"[CHECKIN_STATE_WARN] 保存打卡状态失败: {e}", flush=True)
         return False
@@ -669,12 +669,12 @@ def run_task(mode="auto"):
         )
         if silent_skip:
             msg_skip = (
-                "[FALLBACK] 兜底任务经服务端复核今日已打卡，静默结束不再重复通知。"
+                "[SILENT_SKIP] 经服务端复核全部账号今日均已打卡，静默结束不再重复通知。"
                 if mode == "clock"
-                else "[FALLBACK] 兜底任务经服务端复核今日已打卡，静默跳过周月报与重复通知。"
+                else "[SILENT_SKIP] 经服务端复核全部账号今日均已打卡，静默跳过周月报与重复通知。"
             )
             print(msg_skip, flush=True)
-            return {"clock": clock_res, "report": {"status": "skipped", "message": "Fallback already signed"}}
+            return {"clock": clock_res, "report": {"status": "skipped", "message": "Already signed"}}
 
         if mode == "clock":
             report_res = {"status": "skipped", "message": "Clock only mode"}
