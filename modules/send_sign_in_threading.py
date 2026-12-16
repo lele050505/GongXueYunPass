@@ -228,15 +228,15 @@ def send_sign_in_threading(users, invalid_users=None, total_accounts=None):
         ] or list(global_sign_results)
         global_sign_results[:] = results_snapshot
 
-    # 若为二次兜底任务且服务端复核全部待补账号今日均已打过卡且无配置坏账号，静默跳过重复 PushPlus 推送
-    is_fallback = os.environ.get("IS_FALLBACK_RUN", "").strip().lower() in ("1", "true", "yes")
+    # 非强制运行时，若服务端复核全部账号今日均已打卡且无配置坏账号，静默跳过重复 PushPlus 推送
+    force_checkin = os.environ.get("FORCE_CHECKIN", "").strip().lower() in ("1", "true", "yes")
     if (
-        is_fallback
+        not force_checkin
         and not invalid_users
         and outcomes_snapshot
         and all(item.get("status") == "already_signed" for item in outcomes_snapshot)
     ):
-        print("[FALLBACK] 服务端复核全部待补账号今日均已打卡，静默跳过重复推送", flush=True)
+        print("[SILENT_SKIP] 服务端复核全部账号今日均已打卡，静默跳过重复推送", flush=True)
         return results_snapshot
 
     # 按 pushKey 精准分组（使用结构化 outcome，不再依赖明文手机号字符串匹配）
@@ -258,14 +258,14 @@ def send_sign_in_threading(users, invalid_users=None, total_accounts=None):
         ]
         bucket_outcomes = bucket["outcomes"]
         bucket_invalid = bucket["invalid"]
-        # 兜底任务且该推送组全部账号首次已打卡成功：不重复推送 PushPlus
+        # 非强制运行且该推送组全部账号今日均已打卡且无配置坏账号：不重复推送 PushPlus
         if (
-            is_fallback
+            not force_checkin
             and bucket_outcomes
             and not bucket_invalid
             and all(o.get("status") == "already_signed" for o in bucket_outcomes)
         ):
-            print("[FALLBACK] 该推送组全部账号今日已打卡，跳过 PushPlus 重复推送", flush=True)
+            print("[SILENT_SKIP] 该推送组全部账号今日已打卡，跳过 PushPlus 重复推送", flush=True)
             continue
         total_items = len(bucket_outcomes) + len(bucket_invalid)
         ok_items = sum(1 for o in bucket_outcomes if o.get("status") in ("success", "already_signed"))
