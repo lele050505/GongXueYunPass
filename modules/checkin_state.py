@@ -25,7 +25,7 @@ FALLBACK_SCHEDULE_MAP = {
     "23 10 * * *": "END",
 }
 SCHEDULE_SIGN_TYPE_MAP = {
-    "17 1 * * *": "START",
+    "30 1 * * *": "START",
     "13 3 * * *": "START",
     "17 8 * * *": "END",
     "23 10 * * *": "END",
@@ -37,7 +37,7 @@ SIGN_TYPE_CN = {
 # GitHub Actions schedule 合法执行时段窗口（北京时间 (start_h, start_m) ~ (end_h, end_m)），
 # 防止免费 cron 队列积压 10+ 小时跨日/跨班次乱打（workflow_dispatch 手动/ECS 触发不受此限制）
 SCHEDULE_VALID_WINDOWS = {
-    "START": ((6, 0), (14, 30)),
+    "START": ((9, 30), (14, 30)),
     "END": ((16, 0), (23, 30)),
 }
 STATE_VERSION = 2
@@ -560,6 +560,7 @@ def evaluate_fallback_gate(
     account_hashes=None,
     dispatch_is_fallback: bool = False,
     dispatch_sign_type: str = "",
+    dispatch_force: bool = False,
 ) -> dict:
     """
     综合评估当前触发是否需要运行及待补账号哈希列表：
@@ -571,6 +572,19 @@ def evaluate_fallback_gate(
     norm_event = str(event_name or "").strip()
     norm_sched = str(schedule_expr or "").strip()
     sign_type = resolve_schedule_sign_type(norm_sched, norm_event)
+    norm_dispatch_type = str(dispatch_sign_type or "").strip().upper()
+
+    # 1. 未识别的 schedule 表达式 fail-closed 拦截
+    if norm_event == "schedule" and not sign_type:
+        return {
+            "should_run": False,
+            "is_fallback": False,
+            "reason": f"[SCHEDULE_UNKNOWN_GUARD] 未识别的 schedule 表达式({norm_sched})，fail-closed 跳过",
+            "sign_type": "",
+            "pending_hashes": [],
+            "completed_hashes": [],
+            "total_accounts": len(account_hashes) if isinstance(account_hashes, list) else 0,
+        }
 
     # 1. GitHub Actions schedule 合法时段窗口熔断（防止 14~16 小时队列积压跨日乱打）
     if norm_event == "schedule" and sign_type:
@@ -586,8 +600,20 @@ def evaluate_fallback_gate(
                 "total_accounts": len(account_hashes) if isinstance(account_hashes, list) else 0,
             }
 
+    elif norm_event == "workflow_dispatch" and not dispatch_force and norm_dispatch_type in SIGN_TYPE_CN:
+        in_win, win_info = is_within_schedule_window(norm_dispatch_type, now=now)
+        if not in_win:
+            return {
+                "should_run": False,
+                "is_fallback": bool(dispatch_is_fallback),
+                "reason": f"[WINDOW_GUARD] {win_info}，自动跳过防止提前或非时段误打",
+                "sign_type": norm_dispatch_type,
+                "pending_hashes": [],
+                "completed_hashes": [],
+                "total_accounts": len(account_hashes) if isinstance(account_hashes, list) else 0,
+            }
+
     is_sched_fallback = norm_event == "schedule" and norm_sched in FALLBACK_SCHEDULE_MAP
-    norm_dispatch_type = str(dispatch_sign_type or "").strip().upper()
     is_dispatch_fb = (
         norm_event == "workflow_dispatch"
         and bool(dispatch_is_fallback)
@@ -779,6 +805,7 @@ def main():
             account_hashes=acc_hashes if acc_hashes else None,
             dispatch_is_fallback=dispatch_is_fb,
             dispatch_sign_type=dispatch_sign_type,
+            dispatch_force=dispatch_force,
         )
         pending_hashes = gate["pending_hashes"]
         invalid_note = f" invalid_accounts={invalid_count}" if invalid_count else ""
