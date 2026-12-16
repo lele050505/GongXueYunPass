@@ -238,7 +238,7 @@ class TestCompatAdapter(unittest.TestCase):
     def test_fallback_gate_skips_after_primary_success_and_runs_for_end(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             state_path = os.path.join(tmpdir, "checkin_state.json")
-            now = datetime(2026, 12, 1, 9, 20, tzinfo=checkin_state.SHANGHAI_TZ)
+            now = datetime(2026, 12, 1, 9, 30, tzinfo=checkin_state.SHANGHAI_TZ)
             checkin_state.record_checkin_result(
                 "START", ok=True, detail="上班打卡成功", run_id="1001", now=now, state_file=state_path
             )
@@ -299,7 +299,7 @@ class TestCompatAdapter(unittest.TestCase):
     def test_fallback_gate_skips_on_recorded_holiday(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             state_path = os.path.join(tmpdir, "checkin_state.json")
-            now = datetime(2026, 12, 6, 9, 17, tzinfo=checkin_state.SHANGHAI_TZ)
+            now = datetime(2026, 12, 6, 9, 30, tzinfo=checkin_state.SHANGHAI_TZ)
             checkin_state.record_holiday_skip(reason="周日休息", now=now, state_file=state_path)
 
             should_run, is_fb, _ = checkin_state.should_run_fallback(
@@ -311,8 +311,8 @@ class TestCompatAdapter(unittest.TestCase):
     def test_state_retention_and_success_protection(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             state_path = os.path.join(tmpdir, "checkin_state.json")
-            old_day = datetime(2026, 11, 20, 9, 17, tzinfo=checkin_state.SHANGHAI_TZ)
-            today = datetime(2026, 12, 1, 9, 17, tzinfo=checkin_state.SHANGHAI_TZ)
+            old_day = datetime(2026, 11, 20, 9, 30, tzinfo=checkin_state.SHANGHAI_TZ)
+            today = datetime(2026, 12, 1, 9, 30, tzinfo=checkin_state.SHANGHAI_TZ)
 
             checkin_state.record_checkin_result("START", ok=True, now=old_day, state_file=state_path)
             checkin_state.record_checkin_result("START", ok=True, detail="首次成功", now=today, state_file=state_path)
@@ -437,7 +437,7 @@ class TestCompatAdapter(unittest.TestCase):
         }
         resp_401 = MagicMock()
         resp_401.json.return_value = {"code": 401, "msg": "token失效"}
-        today_str = datetime.now(check_sign_in.shanghai_tz).strftime("%Y-%m-%d 09:17:00")
+        today_str = datetime.now(check_sign_in.shanghai_tz).strftime("%Y-%m-%d 09:30:00")
         resp_ok = MagicMock()
         resp_ok.json.return_value = {"code": 200, "data": [{"type": "START", "createTime": today_str}]}
 
@@ -709,11 +709,12 @@ class TestCompatAdapter(unittest.TestCase):
             gongxueyun_auto._PROXY_RETRY_INSTALLED = orig_installed
 
     def test_schedule_sign_type_locks_cron_shift(self):
-        self.assertEqual(checkin_state.resolve_schedule_sign_type("17 1 * * *", "schedule"), "START")
+        self.assertEqual(checkin_state.resolve_schedule_sign_type("30 1 * * *", "schedule"), "START")
         self.assertEqual(checkin_state.resolve_schedule_sign_type("13 3 * * *", "schedule"), "START")
         self.assertEqual(checkin_state.resolve_schedule_sign_type("17 8 * * *", "schedule"), "END")
         self.assertEqual(checkin_state.resolve_schedule_sign_type("23 10 * * *", "schedule"), "END")
-        self.assertEqual(checkin_state.resolve_schedule_sign_type("17 1 * * *", "workflow_dispatch"), "")
+        self.assertEqual(checkin_state.resolve_schedule_sign_type("17 1 * * *", "schedule"), "")
+        self.assertEqual(checkin_state.resolve_schedule_sign_type("30 1 * * *", "workflow_dispatch"), "")
 
     def test_send_sign_in_does_not_mutate_user_and_threading_handles_missing_keys(self):
         orig_lat, orig_lng = "30.274085", "120.155070"

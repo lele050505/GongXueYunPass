@@ -639,7 +639,7 @@ class TestMultiAccountUpgrade(unittest.TestCase):
         with open(wf_path, "r", encoding="utf-8") as f:
             txt = f.read()
         for expected in (
-            'cron: "17 1 * * *"',
+            'cron: "30 1 * * *"',
             'cron: "13 3 * * *"',
             'cron: "17 8 * * *"',
             'cron: "23 10 * * *"',
@@ -653,6 +653,7 @@ class TestMultiAccountUpgrade(unittest.TestCase):
             "PHONE: ${{ secrets.PHONE }}",
         ):
             self.assertIn(expected, txt)
+        self.assertNotIn('cron: "17 1 * * *"', txt)
 
     def test_run_task_does_not_retry_on_internal_typeerror(self):
         """P1-1: send_sign_in_threading 内部抛真实 TypeError 时绝不捕获重跑，只调用一次"""
@@ -1124,7 +1125,7 @@ class TestMultiAccountUpgrade(unittest.TestCase):
         self.assertIn("ACCOUNT_STAGGER_SECONDS=-5", out)
 
     def test_schedule_window_guard_blocks_severely_delayed_cron(self):
-        """时段窗口门禁：拦截 GitHub Actions 延迟 14~16 小时跨日/跨班次漂移的 schedule 定时"""
+        """时段窗口门禁：拦截早于 09:30 或延迟跨日/跨班次漂移的 schedule/dispatch 触发，旧 cron fail-closed"""
         # 1) 上班兜底漂到次日凌晨 01:30 -> 必须拦截
         midnight = datetime(2026, 12, 14, 1, 30, tzinfo=checkin_state.SHANGHAI_TZ)
         g1 = checkin_state.evaluate_fallback_gate("13 3 * * *", "schedule", now=midnight)
@@ -1143,15 +1144,53 @@ class TestMultiAccountUpgrade(unittest.TestCase):
         self.assertFalse(g3["should_run"])
         self.assertIn("SCHEDULE_WINDOW_GUARD", g3["reason"])
 
-        # 4) 合法时段窗口内正常放行
-        ok_start = datetime(2026, 12, 14, 9, 25, tzinfo=checkin_state.SHANGHAI_TZ)
+        # 4) 早上提前打卡拦截：START 06:57 schedule -> 跳过；START 09:29 dispatch -> 跳过
+        early_sched = datetime(2026, 12, 14, 6, 57, tzinfo=checkin_state.SHANGHAI_TZ)
+        g_early_sched = checkin_state.evaluate_fallback_gate("30 1 * * *", "schedule", now=early_sched)
+        self.assertFalse(g_early_sched["should_run"])
+        self.assertIn("SCHEDULE_WINDOW_GUARD", g_early_sched["reason"])
+
+        before_open = datetime(2026, 12, 14, 9, 29, tzinfo=checkin_state.SHANGHAI_TZ)
+        g_early_dispatch = checkin_state.evaluate_fallback_gate(
+            "", "workflow_dispatch", now=before_open, dispatch_sign_type="START", dispatch_force=False
+        )
+        self.assertFalse(g_early_dispatch["should_run"])
+        self.assertIn("WINDOW_GUARD", g_early_dispatch["reason"])
+
+        # 5) 合法时段窗口边界 09:30 schedule/dispatch -> 放行；END 窗口不变
+        ok_start = datetime(2026, 12, 14, 9, 30, tzinfo=checkin_state.SHANGHAI_TZ)
         ok_end = datetime(2026, 12, 14, 17, 25, tzinfo=checkin_state.SHANGHAI_TZ)
-        self.assertTrue(checkin_state.evaluate_fallback_gate("17 1 * * *", "schedule", now=ok_start)["should_run"])
+        g_ok_sched = checkin_state.evaluate_fallback_gate("30 1 * * *", "schedule", now=ok_start)
+        self.assertTrue(g_ok_sched["should_run"])
+        self.assertEqual(g_ok_sched["sign_type"], "START")
+        g_ok_dispatch = checkin_state.evaluate_fallback_gate(
+            "", "workflow_dispatch", now=ok_start, dispatch_sign_type="START", dispatch_force=False
+        )
+        self.assertTrue(g_ok_dispatch["should_run"])
+        self.assertEqual(g_ok_dispatch["sign_type"], "START")
         self.assertTrue(checkin_state.evaluate_fallback_gate("17 8 * * *", "schedule", now=ok_end)["should_run"])
 
-        # 5) workflow_dispatch 手动/ECS 触发不受 schedule 窗口限制
+        # 6) 旧 cron "17 1 * * *" 不再识别，即使在 09:30 也 fail-closed 跳过
+        g_old_cron = checkin_state.evaluate_fallback_gate("17 1 * * *", "schedule", now=ok_start)
+        self.assertFalse(g_old_cron["should_run"])
+        self.assertEqual(g_old_cron["sign_type"], "")
+        self.assertIn("SCHEDULE_UNKNOWN_GUARD", g_old_cron["reason"])
+
+        # 7) workflow_dispatch 非窗口内仅 force_checkin=true 手动测试豁免
+        self.assertFalse(
+            checkin_state.evaluate_fallback_gate(
+                "", "workflow_dispatch", now=midnight, dispatch_sign_type="END", dispatch_force=False
+            )["should_run"]
+        )
         self.assertTrue(
-            checkin_state.evaluate_fallback_gate("", "workflow_dispatch", now=midnight, dispatch_sign_type="END")["should_run"]
+            checkin_state.evaluate_fallback_gate(
+                "", "workflow_dispatch", now=midnight, dispatch_sign_type="END", dispatch_force=True
+            )["should_run"]
+        )
+        self.assertTrue(
+            checkin_state.evaluate_fallback_gate(
+                "", "workflow_dispatch", now=before_open, dispatch_sign_type="START", dispatch_force=True
+            )["should_run"]
         )
 
     def test_workflow_dispatch_fallback_gate_for_ecs_cron(self):
@@ -1189,6 +1228,255 @@ class TestMultiAccountUpgrade(unittest.TestCase):
             )
             self.assertFalse(g_done["should_run"])
             self.assertTrue(g_done["is_fallback"])
+
+    def test_cli_gate_morning_window_and_old_cron_fail_closed(self):
+        """CLI 门禁 (python -m modules.checkin_state check)：验证 06:57/09:29 拦截、09:30 放行、force 豁免与旧 cron fail-closed"""
+        u_a = _mk_user(phone="13800138001", remark="测试A")
+
+        def run_cli_case(now_dt, event_name, schedule_expr="", sign_type="", force="false"):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                out_file = os.path.join(tmpdir, "github_output.txt")
+                state_file = os.path.join(tmpdir, "checkin_state.json")
+                env_patch = {
+                    "GITHUB_OUTPUT": out_file,
+                    "GITHUB_EVENT_NAME": event_name,
+                    "GITHUB_EVENT_SCHEDULE": schedule_expr,
+                    "INPUT_SIGN_TYPE": sign_type,
+                    "INPUT_IS_FALLBACK": "false",
+                    "INPUT_FORCE_CHECKIN": force,
+                    "USERS_JSON": json.dumps([u_a], ensure_ascii=False),
+                }
+                with (
+                    patch.dict(os.environ, env_patch, clear=False),
+                    patch("sys.argv", ["checkin_state.py", "check", "--state-file", state_file]),
+                    patch("modules.checkin_state._now_shanghai", return_value=now_dt),
+                    redirect_stdout(io.StringIO()) as buf,
+                ):
+                    checkin_state.main()
+                outputs = {}
+                with open(out_file, "r", encoding="utf-8") as f:
+                    for line in f:
+                        if "=" in line:
+                            k, v = line.rstrip("\n").split("=", 1)
+                            outputs[k] = v
+                return outputs, buf.getvalue()
+
+        dt_0657 = datetime(2026, 12, 16, 6, 57, tzinfo=checkin_state.SHANGHAI_TZ)
+        dt_0929 = datetime(2026, 12, 16, 9, 29, tzinfo=checkin_state.SHANGHAI_TZ)
+        dt_0930 = datetime(2026, 12, 16, 9, 30, tzinfo=checkin_state.SHANGHAI_TZ)
+
+        # 1) START 06:57 schedule -> 跳过
+        out, log = run_cli_case(dt_0657, "schedule", schedule_expr="30 1 * * *")
+        self.assertEqual(out["should_run"], "false")
+        self.assertEqual(out["sign_type"], "START")
+        self.assertIn("WINDOW_GUARD", log)
+
+        # 2) START 09:29 dispatch -> 跳过
+        out, log = run_cli_case(dt_0929, "workflow_dispatch", sign_type="START", force="false")
+        self.assertEqual(out["should_run"], "false")
+        self.assertEqual(out["sign_type"], "START")
+        self.assertIn("WINDOW_GUARD", log)
+
+        # 3) START 09:29 dispatch with force_checkin=true -> 放行
+        out, _ = run_cli_case(dt_0929, "workflow_dispatch", sign_type="START", force="true")
+        self.assertEqual(out["should_run"], "true")
+        self.assertEqual(out["sign_type"], "START")
+
+        # 4) START 09:30 schedule -> 放行
+        out, _ = run_cli_case(dt_0930, "schedule", schedule_expr="30 1 * * *")
+        self.assertEqual(out["should_run"], "true")
+        self.assertEqual(out["sign_type"], "START")
+
+        # 5) START 09:30 dispatch -> 放行
+        out, _ = run_cli_case(dt_0930, "workflow_dispatch", sign_type="START", force="false")
+        self.assertEqual(out["should_run"], "true")
+        self.assertEqual(out["sign_type"], "START")
+
+        # 6) 旧 cron "17 1 * * *" 不再识别 -> fail-closed 跳过
+        out, log = run_cli_case(dt_0930, "schedule", schedule_expr="17 1 * * *")
+        self.assertEqual(out["should_run"], "false")
+        self.assertEqual(out["sign_type"], "")
+        self.assertIn("SCHEDULE_UNKNOWN_GUARD", log)
+
+    def test_primary_all_already_signed_silently_skips_push_reports_and_notify(self):
+        """主任务（非兜底）全部 already_signed 且无坏账号 -> 不推 PushPlus、不跑周月报、不发汇总通知"""
+        u_a = _mk_user(phone="13800138001", remark="甲", push_key="pk_a")
+        u_b = _mk_user(phone="13800138002", remark="乙", push_key="pk_b")
+        os.environ["USERS_JSON"] = json.dumps([u_a, u_b], ensure_ascii=False)
+        os.environ["IS_FALLBACK_RUN"] = "false"
+        os.environ["FORCE_CHECKIN"] = "false"
+        os.environ["SIGN_TYPE"] = "START"
+        os.environ["ACCOUNT_STAGGER_MAX"] = "0"
+
+        def fake_send_already(user, timeout=10):
+            label = account_config.format_account_label(user["remark"], user["phone"])
+            h = account_config.get_account_hash(user["phone"])
+            send_sign_in._record_outcome(
+                f"{label} 已打过上班卡, 任务跳过。\n",
+                "START", "already_signed", "今日已打卡（跳过）",
+                account_hash=h, label=label, remark=user["remark"], push_key=user["pushKey"],
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sf = os.path.join(tmpdir, "checkin_state.json")
+            os.environ["CHECKIN_STATE_FILE"] = sf
+            with (
+                patch("modules.holiday_filter.check_workday_status", return_value=(True, "工作日")),
+                patch("gongxueyun_auto.setup_proxy"),
+                patch("modules.send_sign_in_threading.send_sign_in", side_effect=fake_send_already),
+                patch("modules.send_sign_in_threading.push_to_pushplus") as mock_pp,
+                patch("gongxueyun_auto.submit_reports") as mock_reports,
+                patch("gongxueyun_auto.compat_adapter.notify_all") as mock_notify,
+                patch("gongxueyun_auto.send_email") as mock_email,
+            ):
+                res = gongxueyun_auto.run_task(mode="auto")
+
+            mock_pp.assert_not_called()
+            mock_reports.assert_not_called()
+            mock_notify.assert_not_called()
+            mock_email.assert_not_called()
+            self.assertEqual(res["report"]["status"], "skipped")
+            state_saved = checkin_state.load_checkin_state(state_file=sf)
+            today_key = datetime.now(checkin_state.SHANGHAI_TZ).strftime("%Y-%m-%d")
+            self.assertTrue(state_saved["days"][today_key]["START"]["ok"])
+
+    def test_primary_force_checkin_all_already_signed_still_pushes_and_notifies(self):
+        """主任务 FORCE_CHECKIN=true 全部 already_signed -> 照常推送 PushPlus、跑周月报与汇总通知"""
+        u_a = _mk_user(phone="13800138001", remark="甲", push_key="pk_a")
+        os.environ["USERS_JSON"] = json.dumps([u_a], ensure_ascii=False)
+        os.environ["IS_FALLBACK_RUN"] = "false"
+        os.environ["FORCE_CHECKIN"] = "true"
+        os.environ["SIGN_TYPE"] = "START"
+        os.environ["ACCOUNT_STAGGER_MAX"] = "0"
+
+        def fake_send_already(user, timeout=10):
+            label = account_config.format_account_label(user["remark"], user["phone"])
+            h = account_config.get_account_hash(user["phone"])
+            send_sign_in._record_outcome(
+                f"{label} 已打过上班卡, 任务跳过。\n",
+                "START", "already_signed", "今日已打卡（跳过）",
+                account_hash=h, label=label, remark=user["remark"], push_key=user["pushKey"],
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sf = os.path.join(tmpdir, "checkin_state.json")
+            os.environ["CHECKIN_STATE_FILE"] = sf
+            with (
+                patch("modules.holiday_filter.check_workday_status", return_value=(True, "工作日")),
+                patch("gongxueyun_auto.setup_proxy"),
+                patch("modules.send_sign_in_threading.send_sign_in", side_effect=fake_send_already),
+                patch("modules.send_sign_in_threading.push_to_pushplus") as mock_pp,
+                patch("gongxueyun_auto.submit_reports", return_value={"status": "success", "message": "ok"}) as mock_reports,
+                patch("gongxueyun_auto.compat_adapter.notify_all") as mock_notify,
+                patch("gongxueyun_auto.send_email") as mock_email,
+                patch("modules.clean_issues.clean_old_issues"),
+            ):
+                gongxueyun_auto.run_task(mode="auto")
+
+            mock_pp.assert_called_once()
+            mock_reports.assert_called_once()
+            mock_notify.assert_called_once()
+            mock_email.assert_called_once()
+
+    def test_primary_with_success_pushes_and_skips_already_signed_bucket(self):
+        """主任务有 success -> 照常推；其中仅含 already_signed 的独立 pushKey 分组仍静默跳过"""
+        u_a = _mk_user(phone="13800138001", remark="新成功A", push_key="pk_active")
+        u_b = _mk_user(phone="13800138002", remark="已打卡B", push_key="pk_done")
+        os.environ["IS_FALLBACK_RUN"] = "false"
+        os.environ["FORCE_CHECKIN"] = "false"
+        os.environ["SIGN_TYPE"] = "START"
+        os.environ["ACCOUNT_STAGGER_MAX"] = "0"
+
+        def fake_send_mixed(user, timeout=10):
+            label = account_config.format_account_label(user["remark"], user["phone"])
+            h = account_config.get_account_hash(user["phone"])
+            if user["phone"] == "13800138001":
+                send_sign_in._record_outcome(
+                    f"{label}工学云上班打卡成功！\n",
+                    "START", "success", "工学云上班打卡成功！",
+                    account_hash=h, label=label, remark=user["remark"], push_key=user["pushKey"],
+                )
+            else:
+                send_sign_in._record_outcome(
+                    f"{label} 已打过上班卡, 任务跳过。\n",
+                    "START", "already_signed", "今日已打卡（跳过）",
+                    account_hash=h, label=label, remark=user["remark"], push_key=user["pushKey"],
+                )
+
+        pushed_tokens = []
+        with tempfile.TemporaryDirectory() as tmpdir:
+            os.environ["CHECKIN_STATE_FILE"] = os.path.join(tmpdir, "checkin_state.json")
+            with (
+                patch("modules.send_sign_in_threading.send_sign_in", side_effect=fake_send_mixed),
+                patch("modules.send_sign_in_threading.push_to_pushplus", side_effect=lambda u, t, c, k: pushed_tokens.append(k)),
+            ):
+                send_sign_in_threading.send_sign_in_threading([u_a, u_b])
+                silent = gongxueyun_auto._persist_checkin_state_and_check_skip([u_a, u_b], all_enabled_users=[u_a, u_b])
+
+        self.assertEqual(pushed_tokens, ["pk_active"])
+        self.assertFalse(silent)
+
+    def test_primary_already_signed_with_invalid_users_still_pushes_and_does_not_skip(self):
+        """主任务全部已打卡但存在 invalid_users -> 不静默，照常推 PushPlus 且不跳过后续通知"""
+        u_a = _mk_user(phone="13800138001", remark="甲", push_key="pk_a")
+        bad_b = {"label": "[坏账号/138****8002]", "pushKey": "pk_a", "reason": "缺少必填字段: password"}
+        os.environ["IS_FALLBACK_RUN"] = "false"
+        os.environ["FORCE_CHECKIN"] = "false"
+        os.environ["SIGN_TYPE"] = "START"
+        os.environ["ACCOUNT_STAGGER_MAX"] = "0"
+
+        def fake_send_already(user, timeout=10):
+            label = account_config.format_account_label(user["remark"], user["phone"])
+            h = account_config.get_account_hash(user["phone"])
+            send_sign_in._record_outcome(
+                f"{label} 已打过上班卡, 任务跳过。\n",
+                "START", "already_signed", "今日已打卡（跳过）",
+                account_hash=h, label=label, remark=user["remark"], push_key=user["pushKey"],
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            os.environ["CHECKIN_STATE_FILE"] = os.path.join(tmpdir, "checkin_state.json")
+            with (
+                patch("modules.send_sign_in_threading.send_sign_in", side_effect=fake_send_already),
+                patch("modules.send_sign_in_threading.push_to_pushplus") as mock_pp,
+            ):
+                send_sign_in_threading.send_sign_in_threading([u_a], invalid_users=[bad_b])
+                silent = gongxueyun_auto._persist_checkin_state_and_check_skip(
+                    [u_a], all_enabled_users=[u_a], invalid_users=[bad_b]
+                )
+
+        mock_pp.assert_called_once()
+        self.assertIn("配置无效", mock_pp.call_args.args[2])
+        self.assertFalse(silent)
+
+    def test_fallback_all_already_signed_still_silently_skips_push(self):
+        """兜底任务全部 already_signed 且无坏账号 -> 保持原行为，不推 PushPlus 且返回 silent_skip=True"""
+        u_a = _mk_user(phone="13800138001", remark="甲", push_key="pk_a")
+        os.environ["IS_FALLBACK_RUN"] = "true"
+        os.environ["FORCE_CHECKIN"] = "false"
+        os.environ["SIGN_TYPE"] = "START"
+        os.environ["ACCOUNT_STAGGER_MAX"] = "0"
+
+        def fake_send_already(user, timeout=10):
+            label = account_config.format_account_label(user["remark"], user["phone"])
+            h = account_config.get_account_hash(user["phone"])
+            send_sign_in._record_outcome(
+                f"{label} 已打过上班卡, 任务跳过。\n",
+                "START", "already_signed", "今日已打卡（跳过）",
+                account_hash=h, label=label, remark=user["remark"], push_key=user["pushKey"],
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            os.environ["CHECKIN_STATE_FILE"] = os.path.join(tmpdir, "checkin_state.json")
+            with (
+                patch("modules.send_sign_in_threading.send_sign_in", side_effect=fake_send_already),
+                patch("modules.send_sign_in_threading.push_to_pushplus") as mock_pp,
+            ):
+                send_sign_in_threading.send_sign_in_threading([u_a])
+                silent = gongxueyun_auto._persist_checkin_state_and_check_skip([u_a], all_enabled_users=[u_a])
+
+        mock_pp.assert_not_called()
+        self.assertTrue(silent)
 
 
 if __name__ == "__main__":
