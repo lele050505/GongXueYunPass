@@ -280,8 +280,10 @@ def get_submitted_history(token, user_id, plan_id, report_type="week"):
             if _is_token_expired(res_json):
                 raise TokenExpiredError(res_json.get("msg", "token失效"))
             if res_json.get("code") == 200:
-                rows = res_json.get("data") or []
-                if not isinstance(rows, list) or not rows:
+                rows = res_json.get("data")
+                if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+                    raise RuntimeError(f"查询历史 {report_type} 返回无效列表")
+                if not rows:
                     break
                 page_ids = [
                     str(row.get("reportId") or row.get("id"))
@@ -291,8 +293,6 @@ def get_submitted_history(token, user_id, plan_id, report_type="week"):
                 if page_ids and all(rid in seen_ids for rid in page_ids):
                     break
                 for row in rows:
-                    if not isinstance(row, dict):
-                        continue
                     rid = row.get("reportId") or row.get("id")
                     if rid:
                         rid_str = str(rid)

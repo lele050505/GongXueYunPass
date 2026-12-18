@@ -43,58 +43,40 @@ def check_sign(check_sign_token, sign_type, userId=None, sign_info=None, plan_id
     for attempt in range(2):
         try:
             response = requests.post(check_sign_url, json=data, headers=headers, verify=False, timeout=15)
+            if response.status_code == 401:
+                last_err = None
+                break
             response_data = response.json()
             last_err = None
             break
         except Exception as e:
-            last_err = e
-            print(f"[CHECK_SIGN_WARN] 查询打卡记录网络异常 ({attempt + 1}/2): {e}", flush=True)
+            last_err = type(e).__name__
+            print(f"[CHECK_SIGN_WARN] 查询打卡记录网络异常 ({attempt + 1}/2): {last_err}", flush=True)
             if attempt == 0:
                 time.sleep(1.5)
 
     if last_err is not None:
-        raise CheckSignQueryError(f"查询打卡记录网络异常: {last_err}") from last_err
+        raise CheckSignQueryError(f"查询打卡记录网络异常: {last_err}")
 
-    if is_token_expired_response(response_data):
-        raise TokenExpiredError(response_data.get("msg", "token失效"))
+    if response.status_code == 401 or is_token_expired_response(response_data):
+        raise TokenExpiredError("token失效")
 
-    if not isinstance(response_data, dict) or response_data.get("code") != 200:
-        err_code = response_data.get("code") if isinstance(response_data, dict) else "invalid"
-        err_msg = response_data.get("msg", "") if isinstance(response_data, dict) else str(response_data)
-        raise CheckSignQueryError(f"查询打卡记录接口返回异常: code={err_code}, msg={err_msg}")
+    if response.status_code != 200 or not isinstance(response_data, dict) or response_data.get("code") != 200:
+        raise CheckSignQueryError("查询打卡记录接口返回异常")
 
-    # 检查是否有过当天的同类型打卡记录
-    if not response_data.get("data"):
-        print(f"[CHECK_SIGN] 今日({today_prefix})暂无 {sign_type} 打卡记录", flush=True)
-        return False
-    records = response_data["data"] if isinstance(response_data["data"], list) else []
-    safe_keys = (
-        "type",
-        "createTime",
-        "state",
-        "attendanceId",
-        "planId",
-        "attendanceType",
-        "isDelete",
-        "isDeleted",
-        "status",
-    )
-    summary = [
-        {k: rec.get(k) for k in safe_keys if k in rec}
-        for rec in records[:10]
-        if isinstance(rec, dict)
-    ]
-    print(f"[CHECK_SIGN] 服务端返回今日({today_prefix})记录数={len(records)} 摘要={summary}", flush=True)
+    records = response_data.get("data")
+    if not isinstance(records, list) or any(not isinstance(record, dict) for record in records):
+        raise CheckSignQueryError("查询打卡记录返回无效列表")
+
+    print(f"[CHECK_SIGN] 服务端返回今日({today_prefix})记录数={len(records)}", flush=True)
     for record in records:
-        if not isinstance(record, dict):
-            continue
         rec_plan_id = record.get("planId")
         if plan_id and rec_plan_id and str(rec_plan_id) != str(plan_id):
             continue
         rec_time = str(record.get("createTime", ""))
         if record.get("type") == sign_type and (not rec_time or rec_time.startswith(today_prefix)):
             # 当天已打过该类型卡
-            print(f"[CHECK_SIGN] 服务端确认今日({today_prefix})已存在 {sign_type} 打卡记录 (createTime={rec_time})", flush=True)
+            print(f"[CHECK_SIGN] 服务端确认今日({today_prefix})已存在 {sign_type} 打卡记录", flush=True)
             return True
     # 没打过卡
     print(f"[CHECK_SIGN] 今日({today_prefix})尚未查询到 {sign_type} 打卡记录", flush=True)

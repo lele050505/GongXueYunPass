@@ -94,6 +94,7 @@ jobs:
       - name: Run checkin script
         if: steps.fallback_gate.outputs.should_run == 'true'
         env:
+          GITHUB_EVENT_SCHEDULE: ${{ github.event.schedule }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           IS_FALLBACK_RUN: ${{ steps.fallback_gate.outputs.is_fallback }}
           PENDING_ACCOUNTS: ${{ steps.fallback_gate.outputs.pending_accounts }}

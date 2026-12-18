@@ -86,16 +86,14 @@ def push_to_pushplus(users, title, content, token, sign_type="打卡"):
             if users:
                 for user in users:
                     dprint(format_account_label(user.get("remark", ""), user.get("phone", "")), end="")
-                    print("√ 微信消息推送成功！", end="")
-                    dprint(f"响应内容: {resp.text}")
+                    print("√ 微信消息推送成功！")
             else:
                 print("√ 微信消息推送成功！")
         else:
             if users:
                 for user in users:
                     dprint(format_account_label(user.get("remark", ""), user.get("phone", "")), end="")
-                    print("X 微信消息推送失败！", end="")
-                    dprint(f"响应内容: {resp.text}")
+                    print("X 微信消息推送失败！")
             else:
                 print("X 微信消息推送失败！")
     except Exception as e:

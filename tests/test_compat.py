@@ -438,7 +438,7 @@ class TestCompatAdapter(unittest.TestCase):
         resp_401 = MagicMock()
         resp_401.json.return_value = {"code": 401, "msg": "token失效"}
         today_str = datetime.now(check_sign_in.shanghai_tz).strftime("%Y-%m-%d 09:30:00")
-        resp_ok = MagicMock()
+        resp_ok = MagicMock(status_code=200)
         resp_ok.json.return_value = {"code": 200, "data": [{"type": "START", "createTime": today_str}]}
 
         send_sign_in.global_sign_results.clear()
@@ -615,6 +615,59 @@ class TestCompatAdapter(unittest.TestCase):
             with self.assertRaises(check_sign_in.CheckSignQueryError):
                 check_sign_in.check_sign("tok", "START", userId="u1")
 
+    def test_check_sign_rejects_invalid_history_without_logging_response(self):
+        for status, payload in (
+            (503, {"code": 200, "data": []}),
+            (200, {"code": 200}),
+            (200, {"code": 200, "data": None}),
+            (200, {"code": 200, "data": {}}),
+            (200, {"code": 200, "data": ["synthetic-token"]}),
+        ):
+            with self.subTest(status=status, payload=payload):
+                response = MagicMock(status_code=status)
+                response.json.return_value = payload
+                with patch("modules.check_sign_in.requests.post", return_value=response):
+                    with self.assertRaises(check_sign_in.CheckSignQueryError) as error:
+                        check_sign_in.check_sign("synthetic-token", "START")
+                self.assertNotIn("synthetic-token", str(error.exception))
+
+    def test_primary_query_failure_without_local_success_does_not_save(self):
+        user = {"phone": "13800138000", "password": "dummy", "latitude": "30", "longitude": "120"}
+        with (
+            patch.dict(os.environ, {"SIGN_TYPE": "START", "IS_FALLBACK_RUN": "false", "FORCE_CHECKIN": "false"}),
+            patch("modules.send_sign_in.load_checkin_state", return_value={"days": {}}),
+            patch("modules.send_sign_in.get_token", return_value={"token": "dummy-token", "userId": "u1"}),
+            patch("modules.send_sign_in.get_plan_id", return_value="plan1"),
+            patch("modules.send_sign_in.check_sign", side_effect=check_sign_in.CheckSignQueryError("timeout")),
+            patch("modules.send_sign_in.save_user_info") as save,
+            patch("modules.send_sign_in._record_outcome") as outcome,
+        ):
+            send_sign_in.send_sign_in(user)
+        save.assert_not_called()
+        outcome.assert_called_once()
+        self.assertEqual(outcome.call_args.args[2], "failed")
+
+    def test_report_history_rejects_invalid_data(self):
+        for payload in ({"code": 200}, {"code": 200, "data": {}}, {"code": 200, "data": [None]}):
+            with self.subTest(payload=payload):
+                response = MagicMock()
+                response.json.return_value = payload
+                with patch("modules.report_manager.requests.post", return_value=response):
+                    with self.assertRaisesRegex(RuntimeError, "无效列表"):
+                        report_manager.get_submitted_history("dummy-token", "u1", "plan1")
+
+    def test_pushplus_debug_does_not_log_response_body(self):
+        response = MagicMock(text="synthetic-token 13800138000")
+        response.json.return_value = {"code": 200}
+        with (
+            patch("modules.msg_pusher.requests.post", return_value=response),
+            patch.object(msg_pusher.dprint, "DEBUG", True),
+            patch("builtins.print") as log,
+        ):
+            msg_pusher.push_to_pushplus([{"phone": "13800138000"}], "test", "test", "synthetic-token")
+        self.assertNotIn("synthetic-token", str(log.call_args_list))
+        self.assertNotIn("13800138000", str(log.call_args_list))
+
     def test_send_sign_in_skips_conservatively_when_check_sign_fails_and_local_ok(self):
         user = {
             "phone": "13800138000",
@@ -681,6 +734,7 @@ class TestCompatAdapter(unittest.TestCase):
             patch("modules.save_user_info.download_alipay_qr", return_value=None),
             patch("modules.save_user_info.dispatch_cloud_notice", return_value=None),
             patch("modules.save_user_info.popup_windows_notice"),
+            patch("builtins.print") as log,
         ):
             res_b, _, _ = save_user_info.save_user_info(
                 user, "u1", "expired_tok", "plan1", "浙江省", "测试地址",
@@ -689,6 +743,9 @@ class TestCompatAdapter(unittest.TestCase):
         refresh_mock.assert_called_once()
         mock_clear.assert_called()
         self.assertIs(res_b, resp_ok)
+        self.assertNotIn(resp_304.text, str(log.call_args_list))
+        self.assertNotIn(resp_ok.text, str(log.call_args_list))
+        self.assertNotIn(resp_ticket.text, str(log.call_args_list))
 
     def test_proxy_retry_patch_skips_clock_save(self):
         orig_session_request = requests.Session.request

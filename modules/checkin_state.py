@@ -35,7 +35,7 @@ SIGN_TYPE_CN = {
     "END": "下班",
 }
 # GitHub Actions 合法执行时段窗口（北京时间 (start_h, start_m) ~ (end_h, end_m)），
-# 防止免费 cron 队列积压跨日/跨班次乱打或提前打卡（workflow_dispatch 仅 force_checkin=true 手动测试时豁免）
+# 防止免费 cron 队列积压跨日/跨班次乱打或提前打卡（workflow_dispatch 仅 END 的 force_checkin=true 手动测试时豁免）
 SCHEDULE_VALID_WINDOWS = {
     "START": ((9, 30), (14, 30)),
     "END": ((16, 0), (23, 30)),
@@ -565,7 +565,7 @@ def evaluate_fallback_gate(
     """
     综合评估当前触发是否需要运行及待补账号哈希列表：
     - schedule 定时先做表达式识别（未识别 fail-closed）与合法时段窗口校验（防止 GitHub 队列严重积压导致跨日/跨班次/提前乱打）；
-    - workflow_dispatch 同样受合法时段窗口约束（仅 force_checkin=true 手动测试豁免）；
+    - workflow_dispatch 同样受合法时段窗口约束（仅 END 的 force_checkin=true 手动测试豁免）；
     - 支持 schedule 兜底定时以及 workflow_dispatch(is_fallback=true, sign_type=START|END)（如 ECS crontab 准点兜底）；
     - 休息日已跳过：秒跳过；
     - 多账号兜底：仅当全部启用账号今日该班次均已成功才秒跳过，部分成功时仅输出待补账号哈希。
@@ -600,7 +600,11 @@ def evaluate_fallback_gate(
                 "completed_hashes": [],
                 "total_accounts": len(account_hashes) if isinstance(account_hashes, list) else 0,
             }
-    elif norm_event == "workflow_dispatch" and not dispatch_force and norm_dispatch_type in SIGN_TYPE_CN:
+    elif (
+        norm_event == "workflow_dispatch"
+        and norm_dispatch_type in SIGN_TYPE_CN
+        and (norm_dispatch_type == "START" or not dispatch_force)
+    ):
         in_win, win_info = is_within_schedule_window(norm_dispatch_type, now=now)
         if not in_win:
             return {

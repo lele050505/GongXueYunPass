@@ -174,7 +174,7 @@ def send_sign_in(user_info, timeout=10):
         pid = get_plan_id(user_info, token, sign_info)
         try:
             signed = check_sign(token, signType, userId=userId, sign_info=sign_info, plan_id=pid)
-        except CheckSignQueryError as q_err:
+        except CheckSignQueryError:
             today_key = datetime.now(SHANGHAI_TZ).strftime("%Y-%m-%d")
             state_data = load_checkin_state()
             local_ok = is_account_checked_in(
@@ -185,25 +185,13 @@ def send_sign_in(user_info, timeout=10):
                 total_accounts=total_accounts,
                 is_hash=True,
             )
-            is_fallback = os.environ.get("IS_FALLBACK_RUN", "").strip().lower() in ("1", "true", "yes")
-            if local_ok:
-                print(
-                    f"{user_info_prefix} [CHECK_SIGN_GUARD] 查询接口异常({q_err})，但本地状态显示今日 {signType} 已成功，保守跳过防重复！",
-                    flush=True,
-                )
-                signed = True
-            elif is_fallback:
-                print(
-                    f"{user_info_prefix} [CHECK_SIGN_GUARD] 兜底任务查询接口异常({q_err})，保守跳过避免盲打触发风控！",
-                    flush=True,
-                )
+            if not local_ok:
                 raise
-            else:
-                print(
-                    f"{user_info_prefix} [CHECK_SIGN_WARN] 查询接口异常({q_err})且本地无成功记录，谨慎继续执行首次打卡",
-                    flush=True,
-                )
-                signed = False
+            print(
+                f"{user_info_prefix} [CHECK_SIGN_GUARD] 查询接口异常，但本地状态显示今日 {signType} 已成功，保守跳过防重复！",
+                flush=True,
+            )
+            signed = True
         return pid, signed
 
     try:
@@ -211,10 +199,10 @@ def send_sign_in(user_info, timeout=10):
     except CheckSignQueryError as q_err:
         safe_err = redact_sensitive_text(str(q_err), sensitive_vals)
         _record_outcome(
-            f"{user_info_prefix}兜底打卡前置查询异常，保守跳过: {safe_err}\n",
+            f"{user_info_prefix}打卡前置查询异常，保守跳过: {safe_err}\n",
             signType,
             "failed",
-            "兜底前置查询异常保守跳过",
+            "前置查询异常保守跳过",
             account_hash=acc_hash,
             label=user_info_prefix,
             remark=remark,

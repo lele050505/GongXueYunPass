@@ -484,7 +484,7 @@ def save_user_info(
         res = _post_clock_once()
 
     res_text = res.text
-    print(f"[CLOCK_API_FIRST] {account_label} status={res.status_code} body={res.text}", flush=True)
+    print(f"[CLOCK_API_FIRST] {account_label} status={res.status_code}", flush=True)
     if is_clock_save_success(res.text):
         clear_out_reg(user=user)
         clear_account_auth_info(account_key)
@@ -509,7 +509,7 @@ def save_user_info(
                     h2["sign"] = headers["sign"]
                     r_create = session.post(alipay_url, headers=h2, json={}, verify=False, timeout=20)
                     j = r_create.json()
-                    print(f"[ALIPAY_304_CREATE] {r_create.text}", flush=True)
+                    print(f"[ALIPAY_304_CREATE] status={r_create.status_code}", flush=True)
                     if is_token_expired_response(j) and attempt_idx == 0 and _apply_refreshed_auth():
                         continue
                     if j.get("code") == 200 and isinstance(j.get("data"), dict):
@@ -615,7 +615,7 @@ def save_user_info(
                         body_changed = res_poll.text != last_poll_body
                         if attempt % 5 == 0 or poll_ok or body_changed:
                             elapsed_total = int(time.time() - overall_start)
-                            print(f"[ALIPAY_AUTO_POLL #{attempt} / {elapsed_total}s] status={res_poll.status_code} body={res_poll.text}", flush=True)
+                            print(f"[ALIPAY_AUTO_POLL #{attempt} / {elapsed_total}s] status={res_poll.status_code}", flush=True)
                             last_poll_body = res_poll.text
 
                         # 成功入库
@@ -642,7 +642,7 @@ def save_user_info(
                                 if is_clock_save_success(res_grace.text):
                                     elapsed_total = int(time.time() - overall_start)
                                     print(
-                                        f"[ALIPAY_AUTO_POLL #{attempt} / {elapsed_total}s] {account_label} 通过宽限期旧单号({grace_out_no})检测到验证通过！body={res_grace.text}",
+                                        f"[ALIPAY_AUTO_POLL #{attempt} / {elapsed_total}s] {account_label} 通过宽限期旧单号({grace_out_no})检测到验证通过！",
                                         flush=True,
                                     )
                                     res = res_grace

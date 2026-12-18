@@ -1124,6 +1124,42 @@ class TestMultiAccountUpgrade(unittest.TestCase):
         self.assertIn("ACCOUNT_STAGGER_MAX='xyz'", out)
         self.assertIn("ACCOUNT_STAGGER_SECONDS=-5", out)
 
+    def test_runtime_gate_blocks_delayed_and_unknown_schedules(self):
+        for cron, expected in (("30 1 * * *", "14:31"), ("17 1 * * *", "Unknown schedule")):
+            with (
+                self.subTest(cron=cron),
+                patch.dict(os.environ, {"GITHUB_EVENT_NAME": "schedule", "GITHUB_EVENT_SCHEDULE": cron}),
+                patch("compat_adapter.ensure_user_env", return_value=[{"enable": True}]),
+                patch("compat_adapter.get_last_invalid_users", return_value=[]),
+                patch("modules.holiday_filter.check_workday_status", return_value=(True, "workday")),
+                patch("gongxueyun_auto.time.sleep"),
+                patch("gongxueyun_auto.setup_proxy"),
+                patch("modules.checkin_state._now_shanghai", return_value=datetime(
+                    2026, 12, 14, 14, 31, tzinfo=checkin_state.SHANGHAI_TZ
+                )),
+                patch("gongxueyun_auto.send_sign_in_threading") as worker,
+                patch("gongxueyun_auto.submit_reports") as reports,
+                patch("compat_adapter.notify_all") as notify,
+            ):
+                result = gongxueyun_auto.run_task()
+                self.assertEqual(result["status"], "skipped")
+                self.assertIn(expected, result["reason"])
+                worker.assert_not_called()
+                reports.assert_not_called()
+                notify.assert_not_called()
+
+    def test_start_window_boundaries_convert_from_utc(self):
+        for hour, minute, second, expected in (
+            (1, 29, 59, False),
+            (1, 30, 0, True),
+            (6, 30, 0, True),
+            (6, 31, 0, False),
+        ):
+            with self.subTest(hour=hour, minute=minute, second=second):
+                now = datetime.fromisoformat(f"2026-12-14T{hour:02d}:{minute:02d}:{second:02d}+00:00")
+                result = checkin_state.evaluate_fallback_gate("30 1 * * *", "schedule", now=now)
+                self.assertEqual(result["should_run"], expected)
+
     def test_schedule_window_guard_blocks_severely_delayed_cron(self):
         """时段窗口门禁：拦截早于 09:30 或延迟跨日/跨班次漂移的 schedule/dispatch 触发，旧 cron fail-closed"""
         # 1) 上班兜底漂到次日凌晨 01:30 -> 必须拦截
@@ -1176,7 +1212,7 @@ class TestMultiAccountUpgrade(unittest.TestCase):
         self.assertEqual(g_old_cron["sign_type"], "")
         self.assertIn("SCHEDULE_UNKNOWN_GUARD", g_old_cron["reason"])
 
-        # 7) workflow_dispatch 非窗口内仅 force_checkin=true 手动测试豁免
+        # 7) workflow_dispatch 非窗口内仅 END 的 force_checkin=true 手动测试豁免
         self.assertFalse(
             checkin_state.evaluate_fallback_gate(
                 "", "workflow_dispatch", now=midnight, dispatch_sign_type="END", dispatch_force=False
@@ -1187,7 +1223,7 @@ class TestMultiAccountUpgrade(unittest.TestCase):
                 "", "workflow_dispatch", now=midnight, dispatch_sign_type="END", dispatch_force=True
             )["should_run"]
         )
-        self.assertTrue(
+        self.assertFalse(
             checkin_state.evaluate_fallback_gate(
                 "", "workflow_dispatch", now=before_open, dispatch_sign_type="START", dispatch_force=True
             )["should_run"]
@@ -1230,7 +1266,7 @@ class TestMultiAccountUpgrade(unittest.TestCase):
             self.assertTrue(g_done["is_fallback"])
 
     def test_cli_gate_morning_window_and_old_cron_fail_closed(self):
-        """CLI 门禁 (python -m modules.checkin_state check)：验证 06:57/09:29 拦截、09:30 放行、force 豁免与旧 cron fail-closed"""
+        """CLI 门禁 (python -m modules.checkin_state check)：验证 06:57/09:29 拦截、09:30 放行、force START 也拦截与旧 cron fail-closed"""
         u_a = _mk_user(phone="13800138001", remark="测试A")
 
         def run_cli_case(now_dt, event_name, schedule_expr="", sign_type="", force="false"):
@@ -1277,9 +1313,9 @@ class TestMultiAccountUpgrade(unittest.TestCase):
         self.assertEqual(out["sign_type"], "START")
         self.assertIn("WINDOW_GUARD", log)
 
-        # 3) START 09:29 dispatch with force_checkin=true -> 放行
+        # 3) START 09:29 dispatch with force_checkin=true -> 跳过
         out, _ = run_cli_case(dt_0929, "workflow_dispatch", sign_type="START", force="true")
-        self.assertEqual(out["should_run"], "true")
+        self.assertEqual(out["should_run"], "false")
         self.assertEqual(out["sign_type"], "START")
 
         # 4) START 09:30 schedule -> 放行

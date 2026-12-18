@@ -563,10 +563,16 @@ def format_summary_text(
 
 def run_task(mode="auto"):
     """执行一次完整的工学云自动化流程（支持 auto / clock / report，完整支持多账户与单账户向后兼容）"""
-    from modules.checkin_state import redact_sensitive_text
+    from modules.checkin_state import is_within_schedule_window, redact_sensitive_text, resolve_schedule_sign_type
     from modules.save_user_info import clear_all_auth_infos, get_all_auth_infos
 
     print(f"[CLOCK_API_RAW] Initializing GongXueYun Auto with mode={mode}")
+
+    event_name = os.environ.get("GITHUB_EVENT_NAME", "")
+    scheduled_sign_type = resolve_schedule_sign_type(os.environ.get("GITHUB_EVENT_SCHEDULE", ""), event_name)
+    if event_name == "schedule" and not scheduled_sign_type:
+        print("[SCHEDULE_UNKNOWN_GUARD] 未识别的 schedule 表达式，跳过", flush=True)
+        return {"status": "skipped", "reason": "Unknown schedule"}
 
     # 0. 全模式入口清理 304 内存残留，防止 report 模式或同进程复用串入上轮验证链接
     clear_all_auth_infos()
@@ -624,7 +630,15 @@ def run_task(mode="auto"):
     setup_proxy()
 
     enabled_users = [u for u in users if u.get("enable", True)]
-    current_sign_type = _resolve_current_sign_type()
+    current_sign_type = scheduled_sign_type or _resolve_current_sign_type()
+    if mode != "report" and (
+        scheduled_sign_type
+        or (event_name == "workflow_dispatch" and (current_sign_type == "START" or not force_checkin))
+    ):
+        in_window, reason = is_within_schedule_window(current_sign_type)
+        if not in_window:
+            print(f"[WINDOW_GUARD] {reason}，跳过打卡", flush=True)
+            return {"status": "skipped", "reason": reason}
 
     clock_res = []
     report_res = {}
