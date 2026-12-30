@@ -588,7 +588,7 @@ def save_user_info(
                     return session.post(url, headers=headers, json=data, verify=False, timeout=20)
 
                 attempt = 0
-                while time.time() - overall_start < 1800:
+                while time.time() - overall_start < 600:
                     attempt += 1
                     time.sleep(8)
                     res_poll = None
@@ -679,7 +679,7 @@ def save_user_info(
                         and env_refresh_count < MAX_ENV_ERROR_REFRESHES
                     )
 
-                    if (is_expired or should_env_refresh) and (now_ts - overall_start < 1700):
+                    if (is_expired or should_env_refresh) and (now_ts - overall_start < 500):
                         old_out_no = out_no
                         refresh_reason = ""
                         if should_env_refresh and not is_expired:
@@ -803,7 +803,7 @@ def save_user_info(
                                 requests.post(
                                     f"https://api.github.com/repos/{gh_repo}/issues/{single_issue_id}/comments",
                                     headers=gh_headers,
-                                    json={"body": f"⚠️ **等待超时（超过30分钟）**\n\n30分钟内未在手机上完成最新支付宝人脸验证，本次打卡任务已结束。"},
+                                    json={"body": f"⚠️ **等待超时（超过10分钟）**\n\n10分钟内未在手机上完成最新支付宝人脸验证，本次打卡任务已结束。"},
                                     timeout=10
                                 )
                                 requests.patch(

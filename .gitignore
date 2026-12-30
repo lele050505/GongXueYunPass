@@ -16,6 +16,7 @@ cv2/
 *.png
 !user.json.example
 !requirements.txt
+!modules/holidays_cn.json
 findings.md
 progress.md
 task_plan.md

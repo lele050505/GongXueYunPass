@@ -598,7 +598,7 @@ def run_task(mode="auto"):
         print("[CLOCK_API_RAW] No valid user configuration found. Skipping sign-in.")
         return {"status": "skipped", "reason": "No user"}
 
-    # 2. 节假日智能跳过（默认周六打卡，可通过 WORK_ON_SATURDAY 关闭；报告模式不跳过）
+    # 2. 节假日与周日智能跳过（调休补班日正常打；默认周六打卡，可通过 WORK_ON_SATURDAY 关闭；报告模式不跳过）
     force_checkin = os.environ.get("FORCE_CHECKIN", "").strip().lower() in ["1", "true", "yes"]
     if mode != "report":
         try:
@@ -606,7 +606,8 @@ def run_task(mode="auto"):
             should_checkin, holiday_reason = check_workday_status()
             print(f"[HOLIDAY_CHECK] {holiday_reason}", flush=True)
             if not should_checkin and not force_checkin:
-                print(f"[HOLIDAY_CHECK] 任务跳过: {holiday_reason}")
+                # 静默跳过：不打卡、不推送 PushPlus / 邮件通知，仅记录日志与本地休息日状态
+                print(f"[SKIP] {holiday_reason}", flush=True)
                 try:
                     from modules.checkin_state import record_holiday_skip
                     record_holiday_skip(
@@ -615,15 +616,17 @@ def run_task(mode="auto"):
                     )
                 except Exception as state_err:
                     print(f"[CHECKIN_STATE_WARN] 写入休息日状态失败: {state_err}", flush=True)
-                compat_adapter.notify_all("工学云休息日提醒", f"📅 {holiday_reason}\n今日不执行自动打卡，祝您休息愉快！")
                 return {"status": "skipped", "reason": holiday_reason}
+            if not should_checkin and force_checkin:
+                print(f"[HOLIDAY_CHECK] FORCE_CHECKIN=true 绕过休息日跳过: {holiday_reason}", flush=True)
         except Exception as e:
-            print(f"[HOLIDAY_CHECK_WARN] 节假日检测异常: {e}，默认继续执行打卡")
+            # Fail-open：节假日检测异常时默认继续执行打卡（宁可打不可漏打）
+            print(f"[HOLIDAY_CHECK_WARN] 节假日检测异常: {e}，fail-open 默认继续执行打卡", flush=True)
 
-    # 3. 拟人化随机延迟 (15~150 秒随机抖动，避免秒级固定打卡特征)
+    # 3. 拟人化随机延迟 (5~30 秒随机抖动，避免秒级固定打卡特征)
     if os.environ.get("GITHUB_ACTIONS") and not force_checkin and mode != "report":
         import random
-        delay_sec = random.randint(15, 150)
+        delay_sec = random.randint(5, 30)
         print(f"[JITTER] 开启防风控拟人化时间随机抖动，随机延迟 {delay_sec} 秒后开始打卡...", flush=True)
         time.sleep(delay_sec)
 
